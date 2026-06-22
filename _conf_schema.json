@@ -1,0 +1,85 @@
+{
+  "enabled": {
+    "description": "全局启用复读机",
+    "type": "bool",
+    "default": true
+  },  "enabled_default": {
+    "description": "新群默认启用",
+    "type": "bool",
+    "default": true
+  },
+  "min_text_length": {
+    "description": "收录文本最短长度",
+    "type": "int",
+    "default": 2
+  },
+  "max_text_length": {
+    "description": "收录文本最长长度",
+    "type": "int",
+    "default": 120
+  },
+  "answer_threshold": {
+    "description": "接话学习次数阈值基数",
+    "hint": "越大越不容易接话；默认与权重组合为 1/2/3 次门槛。",
+    "type": "int",
+    "default": 3
+  },
+  "answer_threshold_weights": {
+    "description": "接话门槛权重",
+    "hint": "依次对应以 answer_threshold 结尾的连续门槛，默认 [7,23,70] 对应 1/2/3。",
+    "type": "list",
+    "default": [7, 23, 70]
+  },
+  "cross_group_threshold": {
+    "description": "跨群复用所需的不同群数量",
+    "type": "int",
+    "default": 2
+  },
+  "repeat_threshold": {
+    "description": "连续相同发言达到多少次后跟复读",
+    "type": "int",
+    "default": 3
+  },
+  "speak_check_interval_seconds": {
+    "description": "主动发言检查周期（秒）",
+    "type": "int",
+    "default": 60
+  },
+  "speak_base_delay_seconds": {
+    "description": "主动发言基础沉默时间（秒）",
+    "type": "int",
+    "default": 600
+  },
+  "speak_activity_factor": {
+    "description": "平均消息间隔乘数",
+    "hint": "实际等待时间为基础沉默时间 + 平均消息间隔 × 此值。",
+    "type": "float",
+    "default": 5.0
+  },
+  "speak_continuous_probability": {
+    "description": "主动发言后继续接一句的概率",
+    "type": "float",
+    "default": 0.5
+  },
+  "speak_continuous_max": {
+    "description": "一次主动发言最多连续句数",
+    "type": "int",
+    "default": 2
+  },
+  "duplicate_window": {
+    "description": "近期消息与回复去重窗口",
+    "type": "int",
+    "default": 10
+  },
+  "max_messages_per_group": {
+    "description": "每群最多保留的原始消息数",
+    "type": "int",
+    "default": 10000
+  },
+  "stale_relation_days": {
+    "description": "低频关系保留天数",
+    "type": "int",
+    "default": 90
+  }
+}
+

@@ -1,14 +1,51 @@
-# astrbot-plugin-helloworld
+# astrbot_plugin_repeater
 
-AstrBot 插件模板 / A template plugin for AstrBot plugin feature
+面向 AstrBot 4.x 的学习型复读机。插件会收录群友的普通文本消息，学习“上一句 → 下一句”的关系，并以三种方式参与群聊：
 
-> [!NOTE]
-> This repo is just a template of [AstrBot](https://github.com/AstrBotDevs/AstrBot) Plugin.
-> 
-> [AstrBot](https://github.com/AstrBotDevs/AstrBot) is an agentic assistant for both personal and group conversations. It can be deployed across dozens of mainstream instant messaging platforms, including QQ, Telegram, Feishu, DingTalk, Slack, LINE, Discord, Matrix, etc. In addition, it provides a reliable and extensible conversational AI infrastructure for individuals, developers, and teams. Whether you need a personal AI companion, an intelligent customer support agent, an automation assistant, or an enterprise knowledge base, AstrBot enables you to quickly build AI applications directly within your existing messaging workflows.
+- 根据已经学到的上下文随机接话；
+- 连续三次出现相同发言时跟随复读；
+- 群聊沉默一段时间后，主动发送该群过去说过的话。
 
-# Supports
+## 安装与配置
 
-- [AstrBot Repo](https://github.com/AstrBotDevs/AstrBot)
-- [AstrBot Plugin Development Docs (Chinese)](https://docs.astrbot.app/dev/star/plugin-new.html)
-- [AstrBot Plugin Development Docs (English)](https://docs.astrbot.app/en/dev/star/plugin-new.html)
+将仓库安装到 AstrBot 插件目录后，在管理面板的插件配置中调整参数。默认行为：
+
+- 只学习 2–120 字的单行纯文本；
+- 忽略命令、@/唤醒、引用、媒体、链接和机器人自身消息；
+- 回答在至少两个不同群学到后，才允许跨群复用；
+- 每 60 秒检查一次主动发言，群内至少要有 10 条有效消息；
+- 每群最多保留 10,000 条原始消息；90 天未出现且累计不超过两次的关系会被清理。
+
+配置更改后请重载插件，使后台任务周期等参数重新生效。
+
+## 管理命令
+
+以下命令只允许 AstrBot 识别的群管理员使用：
+
+```text
+/repeater status
+/repeater on
+/repeater off
+/repeater forget
+/repeater clear confirm
+```
+
+`forget` 会删除并在本群禁用 Bot 最近一次由本插件发送的内容。`clear confirm` 会永久清除本群的消息、学习关系、发送历史和禁用记录，但不会改变本群开关状态。
+
+## 数据与隐私
+
+数据库位于：
+
+```text
+data/plugin_data/astrbot_plugin_repeater/repeater.sqlite3
+```
+
+插件不会保存群昵称，也不会在复读时标注原发送者。跨群功能仍可能把在多个群反复出现的文本发送到其他群；如不接受这一行为，可把 `cross_group_threshold` 调高。停用或卸载插件前，可以直接备份上述 SQLite 文件；复制文件时建议先停止或重载插件，避免正在写入。
+
+## 开发与测试
+
+```bash
+pytest -q
+```
+
+核心逻辑位于 `repeater/`，不依赖具体平台事件对象，便于使用临时 SQLite 数据库测试。
