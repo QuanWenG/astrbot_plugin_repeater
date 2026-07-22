@@ -5,72 +5,116 @@ import time
 from dataclasses import dataclass
 
 from .config import RepeaterConfig
+from .content import RepeaterMessage, ensure_message
 from .storage import RepeaterStorage, SpeakGroup
-from .text import extract_keywords
 
 
 @dataclass(frozen=True, slots=True)
 class ProactiveMessage:
     group_key: str
     umo: str
-    texts: tuple[str, ...]
+    texts: tuple[RepeaterMessage, ...]
 
 
 class RepeaterEngine:
-    def __init__(self, storage: RepeaterStorage, config: RepeaterConfig, *, rng: random.Random | None = None):
+    def __init__(
+        self,
+        storage: RepeaterStorage,
+        config: RepeaterConfig,
+        *,
+        rng: random.Random | None = None,
+    ):
         self.storage = storage
         self.config = config
         self.rng = rng or random.Random()
 
-    async def choose_reply(self, group_key: str, text: str) -> str | None:
+    async def choose_reply(
+        self, group_key: str, message: RepeaterMessage | str
+    ) -> RepeaterMessage | None:
+        content = ensure_message(message)
         recent_messages = await self.storage.recent_messages(
             group_key, max(self.config.repeat_threshold - 1, self.config.duplicate_window)
         )
         recent_sent = await self.storage.recent_sent(group_key, self.config.duplicate_window)
         tail = self.config.repeat_threshold - 1
-        if tail and len(recent_messages) >= tail and all(item == text for item in recent_messages[:tail]):
-            return text if not recent_sent or recent_sent[0] != text else None
+        if (
+            tail
+            and len(recent_messages) >= tail
+            and all(item.key == content.key for item in recent_messages[:tail])
+        ):
+            return content if not recent_sent or recent_sent[0] != content.key else None
 
         candidates = await self.storage.find_candidates(
-            extract_keywords(text), group_key, self.config.cross_group_threshold
+            content.keywords, group_key, self.config.cross_group_threshold
         )
-        excluded = set(recent_messages[: self.config.duplicate_window])
-        excluded.update(recent_sent)
-        excluded.add(text)
+        recent_keys = {item.key for item in recent_messages[: self.config.duplicate_window]}
         threshold = self.rng.choices(
-            self.config.threshold_choices, weights=self.config.answer_threshold_weights, k=1
+            self.config.threshold_choices,
+            weights=self.config.answer_threshold_weights,
+            k=1,
         )[0]
         available = [
-            item for item in candidates
+            item
+            for item in candidates
             if item.count >= threshold
-            and item.text not in recent_sent
-            and item.text != text
-            and (item.count >= 3 or item.text not in recent_messages)
+            and item.message.key not in recent_sent
+            and item.message.key != content.key
+            and (item.count >= 3 or item.message.key not in recent_keys)
         ]
         if not available:
             return None
-        return self.rng.choices(available, weights=[min(item.count, 10) for item in available], k=1)[0].text
+        return self.rng.choices(
+            available, weights=[min(item.count, 10) for item in available], k=1
+        )[0].message
 
-    async def learn(self, group_key: str, umo: str, text: str, *, now: int | None = None) -> None:
+    async def learn(
+        self,
+        group_key: str,
+        umo: str,
+        message: RepeaterMessage | str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        content = ensure_message(message)
         await self.storage.record_message(
-            group_key, umo, text, extract_keywords(text), now=now,
+            group_key,
+            umo,
+            content,
+            content.keywords,
+            now=now,
             max_messages=self.config.max_messages_per_group,
         )
 
-    async def record_sent(self, group_key: str, text: str, *, now: int | None = None) -> None:
-        await self.storage.record_sent(group_key, text, now=now, keep=max(100, self.config.duplicate_window))
+    async def record_sent(
+        self,
+        group_key: str,
+        message: RepeaterMessage | str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        await self.storage.record_sent(
+            group_key,
+            ensure_message(message),
+            now=now,
+            keep=max(100, self.config.duplicate_window),
+        )
 
     def _group_is_ready(self, group: SpeakGroup, now: int) -> bool:
         if group.last_spoke is not None and group.last_spoke >= group.last_time:
             return False
         duration = max(0, group.last_time - group.first_time)
         average_interval = duration / group.message_count
-        delay = self.config.speak_base_delay_seconds + average_interval * self.config.speak_activity_factor
+        delay = (
+            self.config.speak_base_delay_seconds
+            + average_interval * self.config.speak_activity_factor
+        )
         return now - group.last_time >= delay
 
     async def choose_proactive(self, *, now: int | None = None) -> ProactiveMessage | None:
         now = now or int(time.time())
-        groups = [item for item in await self.storage.speak_groups() if self._group_is_ready(item, now)]
+        groups = [
+            item for item in await self.storage.speak_groups() if self._group_is_ready(item, now)
+        ]
         if not groups:
             return None
         groups.sort(
@@ -78,19 +122,20 @@ class RepeaterEngine:
             reverse=True,
         )
         for group in groups:
-            recent = await self.storage.recent_sent(group.group_key, self.config.duplicate_window)
+            recent = await self.storage.recent_sent(
+                group.group_key, self.config.duplicate_window
+            )
             first = await self.storage.random_group_message(group.group_key, recent)
             if not first:
                 continue
-            texts = [first]
+            messages = [first]
             while (
-                len(texts) < self.config.speak_continuous_max
+                len(messages) < self.config.speak_continuous_max
                 and self.rng.random() < self.config.speak_continuous_probability
             ):
-                follow = await self.choose_reply(group.group_key, texts[-1])
-                if not follow or follow in texts:
+                follow = await self.choose_reply(group.group_key, messages[-1])
+                if not follow or follow.key in {item.key for item in messages}:
                     break
-                texts.append(follow)
-            return ProactiveMessage(group.group_key, group.umo, tuple(texts))
+                messages.append(follow)
+            return ProactiveMessage(group.group_key, group.umo, tuple(messages))
         return None
-

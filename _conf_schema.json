@@ -3,20 +3,41 @@
     "description": "全局启用复读机",
     "type": "bool",
     "default": true
-  },  "enabled_default": {
+  },
+  "enabled_default": {
     "description": "新群默认启用",
     "type": "bool",
     "default": true
   },
   "min_text_length": {
-    "description": "收录文本最短长度",
+    "description": "收录纯文本消息的最短长度",
     "type": "int",
     "default": 2
   },
   "max_text_length": {
-    "description": "收录文本最长长度",
+    "description": "收录消息中的最大文本长度",
     "type": "int",
     "default": 120
+  },
+  "multimodal_enabled": {
+    "description": "学习并复读图片、动图表情和 QQ 原生表情",
+    "type": "bool",
+    "default": true
+  },
+  "max_media_segments": {
+    "description": "单条消息最多收录的图片和表情段数量",
+    "type": "int",
+    "default": 4
+  },
+  "max_image_size_mb": {
+    "description": "单张图片最大大小（MB）",
+    "type": "int",
+    "default": 10
+  },
+  "media_download_timeout_seconds": {
+    "description": "远程图片下载超时（秒）",
+    "type": "int",
+    "default": 15
   },
   "answer_threshold": {
     "description": "接话学习次数阈值基数",
@@ -31,12 +52,13 @@
     "default": [7, 23, 70]
   },
   "cross_group_threshold": {
-    "description": "跨群复用所需的不同群数量",
+    "description": "纯文本跨群复用所需的不同群数量",
+    "hint": "含图片或表情的消息始终只在来源群使用。",
     "type": "int",
     "default": 2
   },
   "repeat_threshold": {
-    "description": "连续相同发言达到多少次后跟复读",
+    "description": "连续相同消息达到多少次后跟复读",
     "type": "int",
     "default": 3
   },
@@ -82,4 +104,3 @@
     "default": 90
   }
 }
-

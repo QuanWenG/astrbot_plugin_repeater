@@ -30,6 +30,10 @@ class RepeaterConfig:
     duplicate_window: int = 10
     max_messages_per_group: int = 10_000
     stale_relation_days: int = 90
+    multimodal_enabled: bool = True
+    max_media_segments: int = 4
+    max_image_size_mb: int = 10
+    media_download_timeout_seconds: int = 15
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> "RepeaterConfig":
@@ -52,18 +56,33 @@ class RepeaterConfig:
             answer_threshold_weights=weights,
             cross_group_threshold=int(_clamp(data.get("cross_group_threshold"), 2, 1, 100)),
             repeat_threshold=int(_clamp(data.get("repeat_threshold"), 3, 2, 20)),
-            speak_check_interval_seconds=int(_clamp(data.get("speak_check_interval_seconds"), 60, 10, 3600)),
-            speak_base_delay_seconds=int(_clamp(data.get("speak_base_delay_seconds"), 600, 0, 86400)),
-            speak_activity_factor=float(_clamp(data.get("speak_activity_factor"), 5.0, 0.0, 100.0)),
-            speak_continuous_probability=float(_clamp(data.get("speak_continuous_probability"), 0.5, 0.0, 1.0)),
+            speak_check_interval_seconds=int(
+                _clamp(data.get("speak_check_interval_seconds"), 60, 10, 3600)
+            ),
+            speak_base_delay_seconds=int(
+                _clamp(data.get("speak_base_delay_seconds"), 600, 0, 86400)
+            ),
+            speak_activity_factor=float(
+                _clamp(data.get("speak_activity_factor"), 5.0, 0.0, 100.0)
+            ),
+            speak_continuous_probability=float(
+                _clamp(data.get("speak_continuous_probability"), 0.5, 0.0, 1.0)
+            ),
             speak_continuous_max=int(_clamp(data.get("speak_continuous_max"), 2, 1, 10)),
             duplicate_window=int(_clamp(data.get("duplicate_window"), 10, 1, 100)),
-            max_messages_per_group=int(_clamp(data.get("max_messages_per_group"), 10_000, 100, 1_000_000)),
+            max_messages_per_group=int(
+                _clamp(data.get("max_messages_per_group"), 10_000, 100, 1_000_000)
+            ),
             stale_relation_days=int(_clamp(data.get("stale_relation_days"), 90, 1, 3650)),
+            multimodal_enabled=bool(data.get("multimodal_enabled", True)),
+            max_media_segments=int(_clamp(data.get("max_media_segments"), 4, 1, 20)),
+            max_image_size_mb=int(_clamp(data.get("max_image_size_mb"), 10, 1, 100)),
+            media_download_timeout_seconds=int(
+                _clamp(data.get("media_download_timeout_seconds"), 15, 1, 120)
+            ),
         )
 
     @property
     def threshold_choices(self) -> tuple[int, ...]:
         start = self.answer_threshold - len(self.answer_threshold_weights) + 1
         return tuple(range(start, self.answer_threshold + 1))
-

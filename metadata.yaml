@@ -1,7 +1,7 @@
 name: astrbot_plugin_repeater
-display_name: 群友复读机
-desc: 学习群聊上下文，智能接话、跟复读并在群沉默后主动发言。
-version: v1.0.0
+display_name: 群友多模态复读机
+desc: 学习群聊上下文，智能接话、复读文字、图片和表情，并在群沉默后主动发言。
+version: v1.1.0
 author: QuanWenG
 repo: https://github.com/QuanWenG/astrbot_plugin_repeater
 astrbot_version: ">=4.9.2,<5"
