@@ -9,6 +9,7 @@ from .text import extract_keywords
 
 PAYLOAD_VERSION = 1
 SUPPORTED_SEGMENTS = frozenset({"plain", "image", "face"})
+MEDIA_PLACEHOLDERS = frozenset({"[表情]", "【表情】"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,12 +57,28 @@ class RepeaterMessage:
     @property
     def plain_text(self) -> str:
         return " ".join(
-            str(segment.value) for segment in self.segments if segment.kind == "plain"
+            str(segment.value)
+            for segment in self.delivery_segments
+            if segment.kind == "plain"
         )
 
     @property
     def has_media(self) -> bool:
         return any(segment.kind != "plain" for segment in self.segments)
+
+    @property
+    def delivery_segments(self) -> tuple[MessageSegment, ...]:
+        """Return segments safe to send, including compatibility for old payloads."""
+        if not self.has_media:
+            return self.segments
+        return tuple(
+            segment
+            for segment in self.segments
+            if not (
+                segment.kind == "plain"
+                and str(segment.value).strip() in MEDIA_PLACEHOLDERS
+            )
+        )
 
     @property
     def keywords(self) -> str:

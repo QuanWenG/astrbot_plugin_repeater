@@ -26,7 +26,7 @@ PLUGIN_NAME = "astrbot_plugin_repeater"
     PLUGIN_NAME,
     "QuanWenG",
     "学习群聊上下文，复读文字、图片与表情，并在群沉默后主动发言",
-    "1.1.0",
+    "1.1.1",
 )
 class RepeaterPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -89,7 +89,7 @@ class RepeaterPlugin(Star):
         if self.media_store is None:
             raise RuntimeError("媒体缓存尚未初始化")
         chain = []
-        for segment in message.segments:
+        for segment in message.delivery_segments:
             if segment.kind == "plain":
                 chain.append(Comp.Plain(str(segment.value)))
             elif segment.kind == "image":

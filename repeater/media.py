@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlparse
 
 import aiohttp
 
-from .content import MessageSegment, RepeaterMessage
+from .content import MEDIA_PLACEHOLDERS, MessageSegment, RepeaterMessage
 from .text import CONTROL_RE, URL_RE, normalize_text
 
 DATA_URI_RE = re.compile(r"^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,(.*)$", re.I | re.S)
@@ -201,7 +201,7 @@ class MessageContentParser:
                 kind = item.__class__.__name__
                 if kind == "Plain":
                     text = normalize_text(str(getattr(item, "text", "")))
-                    if text:
+                    if text and not (media_count and text in MEDIA_PLACEHOLDERS):
                         segments.append(MessageSegment("plain", text))
                 elif kind == "Image":
                     segments.append(

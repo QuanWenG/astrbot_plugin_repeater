@@ -44,6 +44,11 @@ class RepeaterEngine:
         ):
             return content if not recent_sent or recent_sent[0] != content.key else None
 
+        # 与 Pallas 一致：纯图片/表情不做普通上下文检索，只允许上面的
+        # 连续复读逻辑触发，避免看到任意表情就高频匹配另一个无关表情。
+        if not content.plain_text:
+            return None
+
         candidates = await self.storage.find_candidates(
             content.keywords, group_key, self.config.cross_group_threshold
         )
@@ -59,6 +64,7 @@ class RepeaterEngine:
             if item.count >= threshold
             and item.message.key not in recent_sent
             and item.message.key != content.key
+            and (not content.has_media or item.message.has_media)
             and (item.count >= 3 or item.message.key not in recent_keys)
         ]
         if not available:
