@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterable
 
 import aiosqlite
 
@@ -12,12 +14,22 @@ from .content import RepeaterMessage, ensure_message
 
 
 @dataclass(frozen=True, slots=True)
+class ReplyVariant:
+    message: RepeaterMessage
+    content_key: str
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
 class ReplyCandidate:
     message: RepeaterMessage
     keywords: str
+    signature: str
+    variants: tuple[ReplyVariant, ...]
     count: int
     group_count: int
     local: bool
+    has_media: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,14 +50,15 @@ class SpeakGroup:
     last_spoke: int | None
 
 
-SCHEMA_V2 = """
+SCHEMA_V3 = """
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS group_settings (
     group_key TEXT PRIMARY KEY,
     umo TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
     last_seen INTEGER NOT NULL,
-    last_spoke INTEGER
+    last_spoke INTEGER,
+    learning_barrier INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -63,6 +76,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_content
 CREATE TABLE IF NOT EXISTS context_answers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     context_key TEXT NOT NULL,
+    answer_signature TEXT NOT NULL,
     answer_key TEXT NOT NULL,
     answer_payload TEXT NOT NULL,
     answer_keywords TEXT NOT NULL,
@@ -70,10 +84,25 @@ CREATE TABLE IF NOT EXISTS context_answers (
     group_key TEXT NOT NULL,
     count INTEGER NOT NULL DEFAULT 1,
     last_seen INTEGER NOT NULL,
-    UNIQUE(context_key, answer_key, group_key)
+    UNIQUE(context_key, answer_signature, group_key)
 );
 CREATE INDEX IF NOT EXISTS idx_context_lookup ON context_answers(context_key);
 CREATE INDEX IF NOT EXISTS idx_context_group ON context_answers(group_key);
+CREATE TABLE IF NOT EXISTS context_answer_variants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    context_answer_id INTEGER NOT NULL,
+    content_key TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    has_media INTEGER NOT NULL DEFAULT 0,
+    count INTEGER NOT NULL DEFAULT 1,
+    last_seen INTEGER NOT NULL,
+    UNIQUE(context_answer_id, content_key),
+    FOREIGN KEY(context_answer_id) REFERENCES context_answers(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_answer_variants_parent
+    ON context_answer_variants(context_answer_id);
+CREATE INDEX IF NOT EXISTS idx_answer_variants_content
+    ON context_answer_variants(content_key);
 CREATE TABLE IF NOT EXISTS sent_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     group_key TEXT NOT NULL,
@@ -126,17 +155,44 @@ class RepeaterStorage:
             )
         ).fetchone()
         if row is None:
-            await self.db.executescript(SCHEMA_V2)
-            await self.db.execute("PRAGMA user_version=2")
-            await self.db.commit()
+            try:
+                await self.db.executescript(SCHEMA_V3)
+                await self.db.execute("PRAGMA user_version=3")
+                await self.db.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await self.db.execute("ROLLBACK")
+                raise
             return
         columns = await (await self.db.execute("PRAGMA table_info(messages)")).fetchall()
         if any(column["name"] == "text" for column in columns):
             await self._migrate_legacy_schema()
-        else:
-            await self.db.executescript(SCHEMA_V2)
-            await self.db.execute("PRAGMA user_version=2")
+            return
+        context_columns = {
+            column["name"]
+            for column in await (await self.db.execute("PRAGMA table_info(context_answers)")).fetchall()
+        }
+        if "answer_signature" not in context_columns:
+            await self._migrate_v2_schema()
+            return
+        try:
+            await self.db.executescript(SCHEMA_V3)
+            variant_columns = {
+                column["name"]
+                for column in await (
+                    await self.db.execute("PRAGMA table_info(context_answer_variants)")
+                ).fetchall()
+            }
+            if "has_media" not in variant_columns:
+                await self.db.execute(
+                    "ALTER TABLE context_answer_variants ADD COLUMN has_media INTEGER NOT NULL DEFAULT 0"
+                )
+            await self.db.execute("PRAGMA user_version=3")
             await self.db.commit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self.db.execute("ROLLBACK")
+            raise
 
     async def _migrate_legacy_schema(self) -> None:
         try:
@@ -148,9 +204,21 @@ class RepeaterStorage:
                 "idx_sent_group_time",
             ):
                 await self.db.execute(f"DROP INDEX IF EXISTS {index}")
-            for table in ("messages", "context_answers", "sent_history", "banned_phrases"):
+            for table in (
+                "group_settings",
+                "messages",
+                "context_answers",
+                "sent_history",
+                "banned_phrases",
+            ):
                 await self.db.execute(f"ALTER TABLE {table} RENAME TO {table}_legacy")
             await self._create_schema_in_transaction()
+
+            await self.db.execute(
+                """INSERT INTO group_settings(group_key, umo, enabled, last_seen, last_spoke)
+                   SELECT group_key, umo, enabled, last_seen, last_spoke
+                   FROM group_settings_legacy"""
+            )
 
             rows = await (
                 await self.db.execute(
@@ -180,20 +248,13 @@ class RepeaterStorage:
             ).fetchall()
             for row in rows:
                 answer = RepeaterMessage.from_text(row["answer_text"])
-                await self.db.execute(
-                    """INSERT INTO context_answers(
-                           context_key, answer_key, answer_payload, answer_keywords,
-                           answer_has_media, group_key, count, last_seen
-                       ) VALUES (?, ?, ?, ?, 0, ?, ?, ?)""",
-                    (
-                        row["context_key"],
-                        answer.key,
-                        answer.to_json(),
-                        row["answer_keywords"],
-                        row["group_key"],
-                        row["count"],
-                        row["last_seen"],
-                    ),
+                await self._upsert_relation(
+                    row["context_key"],
+                    row["group_key"],
+                    answer,
+                    row["answer_keywords"],
+                    int(row["count"]),
+                    int(row["last_seen"]),
                 )
 
             rows = await (
@@ -221,9 +282,15 @@ class RepeaterStorage:
                        VALUES (?, ?, ?)""",
                     (row["group_key"], message.key, row["created_at"]),
                 )
-            for table in ("messages", "context_answers", "sent_history", "banned_phrases"):
+            for table in (
+                "group_settings",
+                "messages",
+                "context_answers",
+                "sent_history",
+                "banned_phrases",
+            ):
                 await self.db.execute(f"DROP TABLE {table}_legacy")
-            await self.db.execute("PRAGMA user_version=2")
+            await self.db.execute("PRAGMA user_version=3")
             await self.db.commit()
         except Exception:
             with contextlib.suppress(Exception):
@@ -231,13 +298,138 @@ class RepeaterStorage:
             raise
 
     async def _create_schema_in_transaction(self) -> None:
-        for statement in SCHEMA_V2.split(";"):
+        for statement in SCHEMA_V3.split(";"):
             sql = statement.strip()
             if sql and sql.upper() != "BEGIN IMMEDIATE":
                 await self.db.execute(sql)
 
+    async def _upsert_relation(
+        self,
+        context_key: str,
+        group_key: str,
+        answer: RepeaterMessage,
+        answer_keywords: str,
+        count: int,
+        last_seen: int,
+    ) -> None:
+        await self._upsert_relation_data(
+            context_key=context_key,
+            group_key=group_key,
+            answer_key=answer.key,
+            answer_payload=answer.to_json(),
+            answer_keywords=answer_keywords,
+            answer_has_media=answer.has_media,
+            count=count,
+            last_seen=last_seen,
+        )
+
+    async def _upsert_relation_data(
+        self,
+        *,
+        context_key: str,
+        group_key: str,
+        answer_key: str,
+        answer_payload: str,
+        answer_keywords: str,
+        answer_has_media: bool,
+        count: int,
+        last_seen: int,
+    ) -> None:
+        signature = answer_key if answer_has_media else answer_keywords
+        await self.db.execute(
+            """INSERT INTO context_answers(
+                   context_key, answer_signature, answer_key, answer_payload,
+                   answer_keywords, answer_has_media, group_key, count, last_seen
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(context_key, answer_signature, group_key)
+               DO UPDATE SET answer_key=excluded.answer_key,
+                             answer_payload=excluded.answer_payload,
+                             answer_keywords=excluded.answer_keywords,
+                             answer_has_media=excluded.answer_has_media,
+                             count=context_answers.count+excluded.count,
+                             last_seen=MAX(context_answers.last_seen, excluded.last_seen)""",
+            (
+                context_key,
+                signature,
+                answer_key,
+                answer_payload,
+                answer_keywords,
+                int(answer_has_media),
+                group_key,
+                count,
+                last_seen,
+            ),
+        )
+        row = await (
+            await self.db.execute(
+                """SELECT id FROM context_answers
+                   WHERE context_key=? AND answer_signature=? AND group_key=?""",
+                (context_key, signature, group_key),
+            )
+        ).fetchone()
+        await self.db.execute(
+            """INSERT INTO context_answer_variants(
+                   context_answer_id, content_key, payload, has_media, count, last_seen
+               ) VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(context_answer_id, content_key)
+               DO UPDATE SET payload=excluded.payload,
+                             has_media=excluded.has_media,
+                             count=context_answer_variants.count+excluded.count,
+                             last_seen=MAX(context_answer_variants.last_seen, excluded.last_seen)""",
+            (
+                row["id"],
+                answer_key,
+                answer_payload,
+                int(answer_has_media),
+                count,
+                last_seen,
+            ),
+        )
+
+    async def _migrate_v2_schema(self) -> None:
+        """Upgrade V2 relation rows into aggregate answers and variants atomically."""
+        try:
+            await self.db.execute("BEGIN IMMEDIATE")
+            settings_columns = {
+                column["name"]
+                for column in await (await self.db.execute("PRAGMA table_info(group_settings)")).fetchall()
+            }
+            if "learning_barrier" not in settings_columns:
+                await self.db.execute(
+                    "ALTER TABLE group_settings ADD COLUMN learning_barrier INTEGER NOT NULL DEFAULT 0"
+                )
+            await self.db.execute("DROP INDEX IF EXISTS idx_context_lookup")
+            await self.db.execute("DROP INDEX IF EXISTS idx_context_group")
+            await self.db.execute("ALTER TABLE context_answers RENAME TO context_answers_v2")
+            await self._create_schema_in_transaction()
+            rows = await (
+                await self.db.execute(
+                    """SELECT context_key, answer_key, answer_payload, answer_keywords,
+                              answer_has_media, group_key, count, last_seen
+                       FROM context_answers_v2 ORDER BY id"""
+                )
+            ).fetchall()
+            for row in rows:
+                await self._upsert_relation_data(
+                    context_key=row["context_key"],
+                    group_key=row["group_key"],
+                    answer_key=row["answer_key"],
+                    answer_payload=row["answer_payload"],
+                    answer_keywords=row["answer_keywords"],
+                    answer_has_media=bool(row["answer_has_media"]),
+                    count=int(row["count"]),
+                    last_seen=int(row["last_seen"]),
+                )
+            await self.db.execute("DROP TABLE context_answers_v2")
+            await self.db.execute("PRAGMA user_version=3")
+            await self.db.commit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self.db.execute("ROLLBACK")
+            raise
+
     async def ensure_group(self, group_key: str, umo: str, now: int | None = None) -> None:
-        now = now or int(time.time())
+        now = int(time.time()) if now is None else now
         await self.db.execute(
             """INSERT INTO group_settings(group_key, umo, enabled, last_seen)
                VALUES (?, ?, ?, ?)
@@ -260,16 +452,68 @@ class RepeaterStorage:
         async with self._lock:
             await self.ensure_group(group_key, umo)
             await self.db.execute(
-                "UPDATE group_settings SET enabled=? WHERE group_key=?",
+                "UPDATE group_settings SET enabled=?, learning_barrier=1 WHERE group_key=?",
                 (int(enabled), group_key),
             )
             await self.db.commit()
+
+    async def break_context(self, group_key: str, umo: str = "", now: int | None = None) -> None:
+        async with self._lock:
+            await self.ensure_group(group_key, umo or group_key, now)
+            await self.db.execute(
+                "UPDATE group_settings SET learning_barrier=1 WHERE group_key=?",
+                (group_key,),
+            )
+            await self.db.commit()
+
+    async def reply_allowed(
+        self,
+        group_key: str,
+        *,
+        now: int,
+        cooldown_seconds: int,
+        burst_window_seconds: int,
+        burst_limit: int,
+        bypass_cooldown: bool = False,
+        reserved_sends: int = 0,
+    ) -> bool:
+        rows = await (
+            await self.db.execute(
+                """SELECT created_at FROM sent_history
+                   WHERE group_key=? ORDER BY created_at DESC, id DESC LIMIT ?""",
+                (group_key, max(2, burst_limit + 1)),
+            )
+        ).fetchall()
+        if not bypass_cooldown and rows and cooldown_seconds > 0:
+            if now - int(rows[0]["created_at"]) < cooldown_seconds:
+                return False
+        if burst_limit > 0:
+            recent = sum(
+                1
+                for row in rows
+                if now - int(row["created_at"]) < burst_window_seconds
+            )
+            if recent + max(0, reserved_sends) >= burst_limit:
+                return False
+        return True
 
     async def recent_messages(self, group_key: str, limit: int) -> list[RepeaterMessage]:
         rows = await (
             await self.db.execute(
                 "SELECT payload FROM messages WHERE group_key=? ORDER BY id DESC LIMIT ?",
                 (group_key, limit),
+            )
+        ).fetchall()
+        return _valid_messages(row["payload"] for row in rows)
+
+    async def recent_topic_messages(self, group_key: str, limit: int) -> list[RepeaterMessage]:
+        rows = await (
+            await self.db.execute(
+                """SELECT payload, created_at, id FROM messages WHERE group_key=?
+                   UNION ALL
+                   SELECT payload, created_at, id FROM sent_history WHERE group_key=?
+                   ORDER BY created_at DESC, id DESC LIMIT ?""",
+                (group_key, group_key, limit),
             )
         ).fetchall()
         return _valid_messages(row["payload"] for row in rows)
@@ -286,37 +530,97 @@ class RepeaterStorage:
     async def find_candidates(
         self, context_key: str, group_key: str, cross_group_threshold: int
     ) -> list[ReplyCandidate]:
-        rows = await (
+        parent_rows = await (
             await self.db.execute(
-                """SELECT ca.answer_key, ca.answer_payload, ca.answer_keywords,
-                          MAX(ca.answer_has_media) AS has_media,
-                          SUM(ca.count) AS total_count,
-                          COUNT(DISTINCT ca.group_key) AS group_count,
-                          MAX(CASE WHEN ca.group_key=? THEN 1 ELSE 0 END) AS is_local
-                   FROM context_answers ca
-                   WHERE ca.context_key=?
-                     AND NOT EXISTS (
-                         SELECT 1 FROM banned_contents bc
-                         WHERE bc.group_key=? AND bc.content_key=ca.answer_key
-                     )
-                   GROUP BY ca.answer_key, ca.answer_payload, ca.answer_keywords
-                   HAVING is_local=1 OR (has_media=0 AND group_count>=?)""",
-                (group_key, context_key, group_key, cross_group_threshold),
+                """SELECT id, context_key, answer_signature, answer_key,
+                          answer_payload, answer_keywords, answer_has_media,
+                          group_key, count
+                   FROM context_answers WHERE context_key=?""",
+                (context_key,),
             )
         ).fetchall()
+        banned_rows = await (
+            await self.db.execute(
+                "SELECT content_key FROM banned_contents WHERE group_key=?",
+                (group_key,),
+            )
+        ).fetchall()
+        banned = {row["content_key"] for row in banned_rows}
+        grouped: dict[tuple[str, bool], dict] = {}
+        for parent in parent_rows:
+            signature = str(parent["answer_signature"])
+            has_media = bool(parent["answer_has_media"])
+            # Media answers are intentionally local.  Ignore remote rows before
+            # aggregating counts so another group's image cannot increase the
+            # local threshold or selection weight.
+            if has_media and parent["group_key"] != group_key:
+                continue
+            key = (signature, has_media)
+            entry = grouped.setdefault(
+                key,
+                {
+                    "keywords": parent["answer_keywords"],
+                    "count": 0,
+                    "groups": set(),
+                    "local": False,
+                    "parents": [],
+                },
+            )
+            entry["count"] += int(parent["count"])
+            entry["groups"].add(parent["group_key"])
+            entry["local"] = entry["local"] or parent["group_key"] == group_key
+            entry["parents"].append(parent)
+
         candidates: list[ReplyCandidate] = []
-        for row in rows:
-            try:
-                message = RepeaterMessage.from_json(row["answer_payload"])
-            except (TypeError, ValueError):
+        for (signature, has_media), entry in grouped.items():
+            local = bool(entry["local"])
+            group_count = len(entry["groups"])
+            if not local and (has_media or group_count < cross_group_threshold):
+                continue
+            variant_rows = []
+            for parent in entry["parents"]:
+                variant_rows.extend(
+                    await (
+                        await self.db.execute(
+                            """SELECT content_key, payload, count
+                               FROM context_answer_variants
+                               WHERE context_answer_id=?""",
+                            (parent["id"],),
+                        )
+                    ).fetchall()
+                )
+            variant_map: dict[str, ReplyVariant] = {}
+            for row in variant_rows:
+                if row["content_key"] in banned:
+                    continue
+                try:
+                    message = RepeaterMessage.from_json(row["payload"])
+                except (TypeError, ValueError):
+                    continue
+                existing = variant_map.get(row["content_key"])
+                if existing is None:
+                    variant_map[row["content_key"]] = ReplyVariant(
+                        message, row["content_key"], int(row["count"])
+                    )
+                else:
+                    variant_map[row["content_key"]] = ReplyVariant(
+                        existing.message,
+                        existing.content_key,
+                        existing.count + int(row["count"]),
+                    )
+            variants = list(variant_map.values())
+            if not variants:
                 continue
             candidates.append(
                 ReplyCandidate(
-                    message=message,
-                    keywords=row["answer_keywords"],
-                    count=int(row["total_count"]),
-                    group_count=int(row["group_count"]),
-                    local=bool(row["is_local"]),
+                    message=variants[0].message,
+                    keywords=str(entry["keywords"]),
+                    signature=signature,
+                    variants=tuple(variants),
+                    count=int(entry["count"]),
+                    group_count=group_count,
+                    local=local,
+                    has_media=has_media,
                 )
             )
         return candidates
@@ -333,9 +637,15 @@ class RepeaterStorage:
     ) -> None:
         content = ensure_message(message)
         keywords = keywords or content.keywords
-        now = now or int(time.time())
+        now = int(time.time()) if now is None else now
         async with self._lock:
             await self.ensure_group(group_key, umo, now)
+            settings = await (
+                await self.db.execute(
+                    "SELECT learning_barrier FROM group_settings WHERE group_key=?",
+                    (group_key,),
+                )
+            ).fetchone()
             previous = await (
                 await self.db.execute(
                     """SELECT content_key, keywords
@@ -343,27 +653,14 @@ class RepeaterStorage:
                     (group_key,),
                 )
             ).fetchone()
-            if previous is not None and previous["content_key"] != content.key:
+            if not settings["learning_barrier"] and previous is not None and previous["content_key"] != content.key:
+                await self._upsert_relation(
+                    previous["keywords"], group_key, content, keywords, 1, now
+                )
+            if settings["learning_barrier"]:
                 await self.db.execute(
-                    """INSERT INTO context_answers(
-                           context_key, answer_key, answer_payload, answer_keywords,
-                           answer_has_media, group_key, count, last_seen
-                       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-                       ON CONFLICT(context_key, answer_key, group_key)
-                       DO UPDATE SET count=count+1,
-                                     answer_payload=excluded.answer_payload,
-                                     answer_keywords=excluded.answer_keywords,
-                                     answer_has_media=excluded.answer_has_media,
-                                     last_seen=excluded.last_seen""",
-                    (
-                        previous["keywords"],
-                        content.key,
-                        content.to_json(),
-                        keywords,
-                        int(content.has_media),
-                        group_key,
-                        now,
-                    ),
+                    "UPDATE group_settings SET learning_barrier=0 WHERE group_key=?",
+                    (group_key,),
                 )
             await self.db.execute(
                 """INSERT INTO messages(
@@ -395,7 +692,7 @@ class RepeaterStorage:
         keep: int = 100,
     ) -> None:
         content = ensure_message(message)
-        now = now or int(time.time())
+        now = int(time.time()) if now is None else now
         async with self._lock:
             await self.db.execute(
                 """INSERT INTO sent_history(group_key, content_key, payload, created_at)
@@ -437,29 +734,37 @@ class RepeaterStorage:
             for row in rows
         ]
 
+    async def group_messages(
+        self, group_key: str, excluded: Iterable[str] = ()
+    ) -> list[RepeaterMessage]:
+        excluded_set = set(excluded)
+        rows = await (
+            await self.db.execute(
+                """SELECT m.content_key, m.payload FROM messages m
+                   WHERE m.group_key=?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM banned_contents bc
+                         WHERE bc.group_key=? AND bc.content_key=m.content_key
+                     )
+                   GROUP BY m.content_key, m.payload ORDER BY m.id DESC""",
+                (group_key, group_key),
+            )
+        ).fetchall()
+        messages: list[RepeaterMessage] = []
+        for row in rows:
+            if row["content_key"] in excluded_set:
+                continue
+            try:
+                messages.append(RepeaterMessage.from_json(row["payload"]))
+            except (TypeError, ValueError):
+                continue
+        return messages
+
     async def random_group_message(
         self, group_key: str, excluded: list[str]
     ) -> RepeaterMessage | None:
-        placeholders = ",".join("?" for _ in excluded)
-        exclusion_sql = f"AND m.content_key NOT IN ({placeholders})" if excluded else ""
-        rows = await (
-            await self.db.execute(
-                f"""SELECT m.content_key, m.payload FROM messages m
-                    WHERE m.group_key=? {exclusion_sql}
-                      AND NOT EXISTS (
-                          SELECT 1 FROM banned_contents bc
-                          WHERE bc.group_key=? AND bc.content_key=m.content_key
-                      )
-                    GROUP BY m.content_key, m.payload ORDER BY RANDOM()""",
-                (group_key, *excluded, group_key),
-            )
-        ).fetchall()
-        for row in rows:
-            try:
-                return RepeaterMessage.from_json(row["payload"])
-            except (TypeError, ValueError):
-                continue
-        return None
+        messages = await self.group_messages(group_key, excluded)
+        return random.choice(messages) if messages else None
 
     async def stats(self, group_key: str, umo: str) -> GroupStats:
         async with self._lock:
@@ -506,8 +811,19 @@ class RepeaterStorage:
                 (group_key, row["content_key"]),
             )
             await self.db.execute(
-                "DELETE FROM context_answers WHERE group_key=? AND answer_key=?",
-                (group_key, row["content_key"]),
+                """DELETE FROM context_answer_variants
+                   WHERE content_key=? AND context_answer_id IN (
+                       SELECT id FROM context_answers WHERE group_key=?
+                   )""",
+                (row["content_key"], group_key),
+            )
+            await self._refresh_answer_totals(group_key)
+            await self.db.execute(
+                """DELETE FROM context_answers
+                   WHERE group_key=? AND id NOT IN (
+                       SELECT DISTINCT context_answer_id FROM context_answer_variants
+                   )""",
+                (group_key,),
             )
             await self.db.execute(
                 "DELETE FROM sent_history WHERE group_key=? AND content_key=?",
@@ -516,12 +832,67 @@ class RepeaterStorage:
             await self.db.commit()
             return message
 
+    async def _refresh_answer_totals(self, group_key: str) -> None:
+        await self.db.execute(
+            """UPDATE context_answers AS ca
+               SET count=(SELECT COALESCE(SUM(cav.count), 0)
+                          FROM context_answer_variants cav
+                          WHERE cav.context_answer_id=ca.id),
+                   last_seen=(SELECT COALESCE(MAX(cav.last_seen), ca.last_seen)
+                              FROM context_answer_variants cav
+                              WHERE cav.context_answer_id=ca.id)
+               WHERE ca.group_key=?
+                 AND EXISTS (
+                     SELECT 1 FROM context_answer_variants cav
+                     WHERE cav.context_answer_id=ca.id
+                 )""",
+            (group_key,),
+        )
+        await self.db.execute(
+            """UPDATE context_answers AS ca
+               SET answer_key=(SELECT cav.content_key
+                               FROM context_answer_variants cav
+                               WHERE cav.context_answer_id=ca.id
+                               ORDER BY cav.last_seen DESC, cav.id DESC LIMIT 1),
+                   answer_payload=(SELECT cav.payload
+                                   FROM context_answer_variants cav
+                                   WHERE cav.context_answer_id=ca.id
+                                   ORDER BY cav.last_seen DESC, cav.id DESC LIMIT 1),
+                   answer_has_media=(SELECT cav.has_media
+                                     FROM context_answer_variants cav
+                                     WHERE cav.context_answer_id=ca.id
+                                     ORDER BY cav.last_seen DESC, cav.id DESC LIMIT 1)
+               WHERE ca.group_key=?
+                 AND EXISTS (
+                     SELECT 1 FROM context_answer_variants cav
+                     WHERE cav.context_answer_id=ca.id
+                 )""",
+            (group_key,),
+        )
+        await self.db.execute(
+            """DELETE FROM context_answers
+               WHERE group_key=?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM context_answer_variants cav
+                     WHERE cav.context_answer_id=context_answers.id
+                 )""",
+            (group_key,),
+        )
+
     async def clear_group(self, group_key: str) -> None:
         async with self._lock:
+            await self.db.execute(
+                """DELETE FROM context_answer_variants
+                   WHERE context_answer_id IN (
+                       SELECT id FROM context_answers WHERE group_key=?
+                   )""",
+                (group_key,),
+            )
             for table in ("messages", "context_answers", "sent_history", "banned_contents"):
                 await self.db.execute(f"DELETE FROM {table} WHERE group_key=?", (group_key,))
             await self.db.execute(
-                "UPDATE group_settings SET last_spoke=NULL WHERE group_key=?", (group_key,)
+                "UPDATE group_settings SET last_spoke=NULL, learning_barrier=0 WHERE group_key=?",
+                (group_key,),
             )
             await self.db.commit()
 
@@ -532,8 +903,23 @@ class RepeaterStorage:
                 (group_key, content_key),
             )
             await self.db.execute(
-                "DELETE FROM context_answers WHERE group_key=? AND answer_key=?",
+                "DELETE FROM sent_history WHERE group_key=? AND content_key=?",
                 (group_key, content_key),
+            )
+            await self.db.execute(
+                """DELETE FROM context_answer_variants
+                   WHERE content_key=? AND context_answer_id IN (
+                       SELECT id FROM context_answers WHERE group_key=?
+                   )""",
+                (content_key, group_key),
+            )
+            await self._refresh_answer_totals(group_key)
+            await self.db.execute(
+                """DELETE FROM context_answers
+                   WHERE group_key=? AND id NOT IN (
+                       SELECT DISTINCT context_answer_id FROM context_answer_variants
+                   )""",
+                (group_key,),
             )
             await self.db.commit()
 
@@ -551,6 +937,7 @@ class RepeaterStorage:
             await self.db.execute(
                 """SELECT payload FROM messages
                    UNION SELECT answer_payload AS payload FROM context_answers
+                   UNION SELECT payload FROM context_answer_variants
                    UNION SELECT payload FROM sent_history"""
             )
         ).fetchall()

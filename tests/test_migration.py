@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from repeater.content import RepeaterMessage
 from repeater.storage import RepeaterStorage
 
 
@@ -73,13 +74,89 @@ async def test_legacy_database_migrates_without_losing_behavior(tmp_path):
 
     connection = sqlite3.connect(path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
         columns = {
             row[1] for row in connection.execute("PRAGMA table_info(messages)").fetchall()
         }
         assert {"content_key", "payload", "has_media"} <= columns
+        context_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(context_answers)").fetchall()
+        }
+        assert "answer_signature" in context_columns
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='context_answer_variants'"
+        ).fetchone()
         assert not connection.execute(
             "SELECT 1 FROM sqlite_master WHERE name LIKE '%_legacy'"
+        ).fetchone()
+    finally:
+        connection.close()
+
+
+def create_v2_database(path):
+    first = RepeaterMessage.from_text("答案一")
+    second = RepeaterMessage.from_text("答案二")
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE group_settings (
+            group_key TEXT PRIMARY KEY, umo TEXT NOT NULL, enabled INTEGER NOT NULL,
+            last_seen INTEGER NOT NULL, last_spoke INTEGER
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, group_key TEXT NOT NULL,
+            content_key TEXT NOT NULL, payload TEXT NOT NULL, keywords TEXT NOT NULL,
+            has_media INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE context_answers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, context_key TEXT NOT NULL,
+            answer_key TEXT NOT NULL, answer_payload TEXT NOT NULL,
+            answer_keywords TEXT NOT NULL, answer_has_media INTEGER NOT NULL DEFAULT 0,
+            group_key TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 1,
+            last_seen INTEGER NOT NULL, UNIQUE(context_key, answer_key, group_key)
+        );
+        CREATE TABLE sent_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, group_key TEXT NOT NULL,
+            content_key TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE banned_contents (
+            group_key TEXT NOT NULL, content_key TEXT NOT NULL, created_at INTEGER NOT NULL,
+            PRIMARY KEY(group_key, content_key)
+        );
+        PRAGMA user_version=2;
+        """
+    )
+    connection.execute("INSERT INTO group_settings VALUES ('g1', 'umo:g1', 1, 100, NULL)")
+    for index, message in enumerate((first, second), start=1):
+        connection.execute(
+            """INSERT INTO context_answers(
+                   context_key, answer_key, answer_payload, answer_keywords,
+                   answer_has_media, group_key, count, last_seen
+               ) VALUES (?, ?, ?, ?, 0, 'g1', 1, ?)""",
+            ("触发", message.key, message.to_json(), "答案", 100 + index),
+        )
+    connection.commit()
+    connection.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_database_migrates_and_aggregates_answer_variants(tmp_path):
+    path = tmp_path / "v2.sqlite3"
+    create_v2_database(path)
+    storage = RepeaterStorage(path)
+    await storage.open()
+    try:
+        candidates = await storage.find_candidates("触发", "g1", 2)
+        assert len(candidates) == 1
+        assert candidates[0].count == 2
+        assert {variant.message.plain_text for variant in candidates[0].variants} == {"答案一", "答案二"}
+    finally:
+        await storage.close()
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='context_answer_variants'"
         ).fetchone()
     finally:
         connection.close()

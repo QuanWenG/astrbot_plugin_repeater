@@ -130,6 +130,18 @@ class RepeaterPlugin(Star):
                 if proactive is None:
                     continue
                 for message in proactive.texts:
+                    # A normal reply may have been recorded after the proactive
+                    # batch was selected. Recheck the shared burst window before
+                    # each actual send so the batch cannot overshoot its limit.
+                    if not await storage.reply_allowed(
+                        proactive.group_key,
+                        now=int(time.time()),
+                        cooldown_seconds=self.plugin_config.reply_cooldown_seconds,
+                        burst_window_seconds=self.plugin_config.reply_burst_window_seconds,
+                        burst_limit=self.plugin_config.reply_burst_limit,
+                        bypass_cooldown=True,
+                    ):
+                        break
                     try:
                         chain = MessageChain(chain=self._to_components(message))
                     except (MediaError, OSError, ValueError):
@@ -161,6 +173,7 @@ class RepeaterPlugin(Star):
             event.get_messages(), is_wake=event.is_at_or_wake_command
         )
         if message is None:
+            await storage.break_context(group_key, event.unified_msg_origin)
             return
 
         # 与 Pallas 一致：先按已有语料找回复，再学习当前消息。

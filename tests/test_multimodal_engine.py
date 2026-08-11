@@ -60,6 +60,23 @@ async def test_multimodal_context_is_local_but_text_still_crosses_groups(storage
 
 
 @pytest.mark.asyncio
+async def test_media_candidate_count_does_not_include_other_groups(storage):
+    engine = engine_for(storage, cross_group_threshold=2)
+    prompt = mixed("同一标题", "prompt.png")
+    answer = image("answer.gif")
+    await engine.learn("g1", "umo:g1", prompt, now=100)
+    await engine.learn("g1", "umo:g1", answer, now=101)
+    for index in range(5):
+        await engine.learn("g2", "umo:g2", prompt, now=200 + index * 2)
+        await engine.learn("g2", "umo:g2", answer, now=201 + index * 2)
+
+    candidates = await storage.find_candidates(prompt.keywords, "g1", 2)
+    assert len(candidates) == 1
+    assert candidates[0].count == 1
+    assert candidates[0].group_count == 1
+
+
+@pytest.mark.asyncio
 async def test_media_only_context_does_not_trigger_unrelated_expression(storage):
     engine = engine_for(storage)
     prompt = image("prompt.png")

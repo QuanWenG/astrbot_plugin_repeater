@@ -20,6 +20,8 @@ class RepeaterConfig:
     max_text_length: int = 120
     answer_threshold: int = 3
     answer_threshold_weights: tuple[int, ...] = (7, 23, 70)
+    topics_size: int = 16
+    topics_importance: int = 10_000
     cross_group_threshold: int = 2
     repeat_threshold: int = 3
     speak_check_interval_seconds: int = 60
@@ -28,6 +30,9 @@ class RepeaterConfig:
     speak_continuous_probability: float = 0.5
     speak_continuous_max: int = 2
     duplicate_window: int = 10
+    reply_cooldown_seconds: int = 15
+    reply_burst_window_seconds: int = 180
+    reply_burst_limit: int = 3
     max_messages_per_group: int = 10_000
     stale_relation_days: int = 90
     multimodal_enabled: bool = True
@@ -54,6 +59,8 @@ class RepeaterConfig:
             max_text_length=max_length,
             answer_threshold=threshold,
             answer_threshold_weights=weights,
+            topics_size=int(_clamp(data.get("topics_size"), 16, 1, 1000)),
+            topics_importance=int(_clamp(data.get("topics_importance"), 10_000, 0, 1_000_000)),
             cross_group_threshold=int(_clamp(data.get("cross_group_threshold"), 2, 1, 100)),
             repeat_threshold=int(_clamp(data.get("repeat_threshold"), 3, 2, 20)),
             speak_check_interval_seconds=int(
@@ -70,6 +77,13 @@ class RepeaterConfig:
             ),
             speak_continuous_max=int(_clamp(data.get("speak_continuous_max"), 2, 1, 10)),
             duplicate_window=int(_clamp(data.get("duplicate_window"), 10, 1, 100)),
+            reply_cooldown_seconds=int(
+                _clamp(data.get("reply_cooldown_seconds"), 15, 0, 86_400)
+            ),
+            reply_burst_window_seconds=int(
+                _clamp(data.get("reply_burst_window_seconds"), 180, 1, 86_400)
+            ),
+            reply_burst_limit=int(_clamp(data.get("reply_burst_limit"), 3, 1, 100)),
             max_messages_per_group=int(
                 _clamp(data.get("max_messages_per_group"), 10_000, 100, 1_000_000)
             ),

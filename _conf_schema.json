@@ -51,6 +51,18 @@
     "type": "list",
     "default": [7, 23, 70]
   },
+  "topics_size": {
+    "description": "每群保留的近期上下文关键词数量",
+    "hint": "用于提高当前话题相关回复的优先级。",
+    "type": "int",
+    "default": 16
+  },
+  "topics_importance": {
+    "description": "近期话题命中时的接话权重加成",
+    "hint": "数值越大越倾向延续当前话题。",
+    "type": "int",
+    "default": 10000
+  },
   "cross_group_threshold": {
     "description": "纯文本跨群复用所需的不同群数量",
     "hint": "含图片或表情的消息始终只在来源群使用。",
@@ -92,6 +104,21 @@
     "description": "近期消息与回复去重窗口",
     "type": "int",
     "default": 10
+  },
+  "reply_cooldown_seconds": {
+    "description": "同群普通接话的最短间隔（秒）",
+    "type": "int",
+    "default": 15
+  },
+  "reply_burst_window_seconds": {
+    "description": "普通/主动发言短窗限制的时间范围（秒）",
+    "type": "int",
+    "default": 180
+  },
+  "reply_burst_limit": {
+    "description": "短窗内普通/主动发言最多次数",
+    "type": "int",
+    "default": 3
   },
   "max_messages_per_group": {
     "description": "每群最多保留的原始消息数",
