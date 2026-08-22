@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import random
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -33,6 +34,15 @@ class ReplyCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class StoredMessage:
+    message: RepeaterMessage
+    author_id: str | None
+    is_bot: bool
+    event_key: str | None
+    created_at: int
+
+
+@dataclass(frozen=True, slots=True)
 class GroupStats:
     enabled: bool
     message_count: int
@@ -50,7 +60,7 @@ class SpeakGroup:
     last_spoke: int | None
 
 
-SCHEMA_V3 = """
+SCHEMA_V4 = """
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS group_settings (
     group_key TEXT PRIMARY KEY,
@@ -67,12 +77,17 @@ CREATE TABLE IF NOT EXISTS messages (
     payload TEXT NOT NULL,
     keywords TEXT NOT NULL,
     has_media INTEGER NOT NULL DEFAULT 0,
+    author_id TEXT,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    event_key TEXT,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_group_time
     ON messages(group_key, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_content
     ON messages(group_key, content_key);
+CREATE INDEX IF NOT EXISTS idx_messages_group_author
+    ON messages(group_key, author_id, is_bot, created_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS context_answers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     context_key TEXT NOT NULL,
@@ -118,6 +133,30 @@ CREATE TABLE IF NOT EXISTS banned_contents (
     created_at INTEGER NOT NULL,
     PRIMARY KEY(group_key, content_key)
 );
+CREATE TABLE IF NOT EXISTS banned_keywords (
+    group_key TEXT NOT NULL,
+    keyword TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(group_key, keyword)
+);
+CREATE TABLE IF NOT EXISTS processed_events (
+    event_key TEXT PRIMARY KEY,
+    group_key TEXT NOT NULL,
+    seen_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_processed_events_seen
+    ON processed_events(seen_at);
+CREATE TABLE IF NOT EXISTS send_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    group_key TEXT NOT NULL,
+    content_key TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_send_reservations_group
+    ON send_reservations(group_key, expires_at);
+PRAGMA user_version=4;
 """
 
 
@@ -156,8 +195,8 @@ class RepeaterStorage:
         ).fetchone()
         if row is None:
             try:
-                await self.db.executescript(SCHEMA_V3)
-                await self.db.execute("PRAGMA user_version=3")
+                await self.db.executescript(SCHEMA_V4)
+                await self.db.execute("PRAGMA user_version=4")
                 await self.db.commit()
             except Exception:
                 with contextlib.suppress(Exception):
@@ -176,7 +215,18 @@ class RepeaterStorage:
             await self._migrate_v2_schema()
             return
         try:
-            await self.db.executescript(SCHEMA_V3)
+            message_column_names = {
+                column["name"]
+                for column in await (await self.db.execute("PRAGMA table_info(messages)")).fetchall()
+            }
+            for name, definition in (
+                ("author_id", "TEXT"),
+                ("is_bot", "INTEGER NOT NULL DEFAULT 0"),
+                ("event_key", "TEXT"),
+            ):
+                if name not in message_column_names:
+                    await self.db.execute(f"ALTER TABLE messages ADD COLUMN {name} {definition}")
+            await self.db.executescript(SCHEMA_V4)
             variant_columns = {
                 column["name"]
                 for column in await (
@@ -187,7 +237,7 @@ class RepeaterStorage:
                 await self.db.execute(
                     "ALTER TABLE context_answer_variants ADD COLUMN has_media INTEGER NOT NULL DEFAULT 0"
                 )
-            await self.db.execute("PRAGMA user_version=3")
+            await self.db.execute("PRAGMA user_version=4")
             await self.db.commit()
         except Exception:
             with contextlib.suppress(Exception):
@@ -290,7 +340,7 @@ class RepeaterStorage:
                 "banned_phrases",
             ):
                 await self.db.execute(f"DROP TABLE {table}_legacy")
-            await self.db.execute("PRAGMA user_version=3")
+            await self.db.execute("PRAGMA user_version=4")
             await self.db.commit()
         except Exception:
             with contextlib.suppress(Exception):
@@ -298,7 +348,7 @@ class RepeaterStorage:
             raise
 
     async def _create_schema_in_transaction(self) -> None:
-        for statement in SCHEMA_V3.split(";"):
+        for statement in SCHEMA_V4.split(";"):
             sql = statement.strip()
             if sql and sql.upper() != "BEGIN IMMEDIATE":
                 await self.db.execute(sql)
@@ -398,6 +448,17 @@ class RepeaterStorage:
                 await self.db.execute(
                     "ALTER TABLE group_settings ADD COLUMN learning_barrier INTEGER NOT NULL DEFAULT 0"
                 )
+            message_columns = {
+                column["name"]
+                for column in await (await self.db.execute("PRAGMA table_info(messages)")).fetchall()
+            }
+            for name, definition in (
+                ("author_id", "TEXT"),
+                ("is_bot", "INTEGER NOT NULL DEFAULT 0"),
+                ("event_key", "TEXT"),
+            ):
+                if name not in message_columns:
+                    await self.db.execute(f"ALTER TABLE messages ADD COLUMN {name} {definition}")
             await self.db.execute("DROP INDEX IF EXISTS idx_context_lookup")
             await self.db.execute("DROP INDEX IF EXISTS idx_context_group")
             await self.db.execute("ALTER TABLE context_answers RENAME TO context_answers_v2")
@@ -421,7 +482,7 @@ class RepeaterStorage:
                     last_seen=int(row["last_seen"]),
                 )
             await self.db.execute("DROP TABLE context_answers_v2")
-            await self.db.execute("PRAGMA user_version=3")
+            await self.db.execute("PRAGMA user_version=4")
             await self.db.commit()
         except Exception:
             with contextlib.suppress(Exception):
@@ -466,6 +527,73 @@ class RepeaterStorage:
             )
             await self.db.commit()
 
+    async def claim_event(
+        self,
+        event_key: str,
+        group_key: str,
+        *,
+        now: int,
+        retention_seconds: int = 86_400,
+    ) -> bool:
+        if not event_key:
+            return True
+        async with self._lock:
+            await self.db.execute(
+                "DELETE FROM processed_events WHERE seen_at<?",
+                (now - max(60, retention_seconds),),
+            )
+            cursor = await self.db.execute(
+                "INSERT OR IGNORE INTO processed_events(event_key, group_key, seen_at) VALUES (?, ?, ?)",
+                (event_key, group_key, now),
+            )
+            await self.db.commit()
+        return cursor.rowcount == 1
+
+    async def _purge_expired_reservations(self, now: int) -> None:
+        await self.db.execute(
+            "DELETE FROM send_reservations WHERE expires_at<=?",
+            (now,),
+        )
+
+    async def _reply_allowed_unlocked(
+        self,
+        group_key: str,
+        *,
+        now: int,
+        cooldown_seconds: int,
+        burst_window_seconds: int,
+        burst_limit: int,
+    ) -> bool:
+        pending = await (
+            await self.db.execute(
+                "SELECT 1 FROM send_reservations WHERE group_key=? LIMIT 1",
+                (group_key,),
+            )
+        ).fetchone()
+        if pending is not None:
+            return False
+        rows = await (
+            await self.db.execute(
+                """SELECT created_at FROM sent_history
+                   WHERE group_key=? ORDER BY created_at DESC, id DESC LIMIT ?""",
+                (group_key, max(2, burst_limit + 1)),
+            )
+        ).fetchall()
+        if rows and cooldown_seconds > 0:
+            # Pallas uses `last_reply + cooldown < now`, so the exact boundary
+            # is still inside the cooldown window.
+            if int(rows[0]["created_at"]) + cooldown_seconds >= now:
+                return False
+        if burst_limit > 0:
+            recent = sum(
+                1
+                for row in rows
+                if now - int(row["created_at"]) < burst_window_seconds
+            )
+            if recent >= burst_limit:
+                return False
+        return True
+
     async def reply_allowed(
         self,
         group_key: str,
@@ -474,37 +602,144 @@ class RepeaterStorage:
         cooldown_seconds: int,
         burst_window_seconds: int,
         burst_limit: int,
-        bypass_cooldown: bool = False,
-        reserved_sends: int = 0,
     ) -> bool:
-        rows = await (
-            await self.db.execute(
-                """SELECT created_at FROM sent_history
-                   WHERE group_key=? ORDER BY created_at DESC, id DESC LIMIT ?""",
-                (group_key, max(2, burst_limit + 1)),
+        async with self._lock:
+            await self._purge_expired_reservations(now)
+            allowed = await self._reply_allowed_unlocked(
+                group_key,
+                now=now,
+                cooldown_seconds=cooldown_seconds,
+                burst_window_seconds=burst_window_seconds,
+                burst_limit=burst_limit,
             )
-        ).fetchall()
-        if not bypass_cooldown and rows and cooldown_seconds > 0:
-            if now - int(rows[0]["created_at"]) < cooldown_seconds:
-                return False
-        if burst_limit > 0:
-            recent = sum(
-                1
-                for row in rows
-                if now - int(row["created_at"]) < burst_window_seconds
-            )
-            if recent + max(0, reserved_sends) >= burst_limit:
-                return False
-        return True
+            await self.db.commit()
+            return allowed
 
-    async def recent_messages(self, group_key: str, limit: int) -> list[RepeaterMessage]:
+    async def reserve_send(
+        self,
+        group_key: str,
+        message: RepeaterMessage | str,
+        *,
+        now: int,
+        cooldown_seconds: int,
+        burst_window_seconds: int,
+        burst_limit: int,
+        ttl_seconds: int = 120,
+    ) -> str | None:
+        content = ensure_message(message)
+        reservation_id = uuid.uuid4().hex
+        async with self._lock:
+            await self._purge_expired_reservations(now)
+            if not await self._reply_allowed_unlocked(
+                group_key,
+                now=now,
+                cooldown_seconds=cooldown_seconds,
+                burst_window_seconds=burst_window_seconds,
+                burst_limit=burst_limit,
+            ):
+                await self.db.commit()
+                return None
+            await self.db.execute(
+                """INSERT INTO send_reservations(
+                       reservation_id, group_key, content_key, payload, created_at, expires_at
+                   ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    reservation_id,
+                    group_key,
+                    content.key,
+                    content.to_json(),
+                    now,
+                    now + max(5, ttl_seconds),
+                ),
+            )
+            await self.db.commit()
+        return reservation_id
+
+    async def complete_send(
+        self,
+        reservation_id: str,
+        *,
+        now: int,
+        keep: int = 100,
+    ) -> RepeaterMessage | None:
+        async with self._lock:
+            row = await (
+                await self.db.execute(
+                    """SELECT group_key, content_key, payload, expires_at
+                       FROM send_reservations WHERE reservation_id=?""",
+                    (reservation_id,),
+                )
+            ).fetchone()
+            if row is None or int(row["expires_at"]) <= now:
+                await self.db.execute(
+                    "DELETE FROM send_reservations WHERE reservation_id=?",
+                    (reservation_id,),
+                )
+                await self.db.commit()
+                return None
+            message = RepeaterMessage.from_json(row["payload"])
+            await self.db.execute(
+                "DELETE FROM send_reservations WHERE reservation_id=?",
+                (reservation_id,),
+            )
+            await self.db.execute(
+                """INSERT INTO sent_history(group_key, content_key, payload, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (row["group_key"], row["content_key"], row["payload"], now),
+            )
+            await self.db.execute(
+                "UPDATE group_settings SET last_spoke=? WHERE group_key=?",
+                (now, row["group_key"]),
+            )
+            await self.db.execute(
+                """DELETE FROM sent_history WHERE group_key=? AND id NOT IN (
+                       SELECT id FROM sent_history WHERE group_key=? ORDER BY id DESC LIMIT ?
+                   )""",
+                (row["group_key"], row["group_key"], max(1, keep)),
+            )
+            await self.db.commit()
+        return message
+
+    async def cancel_send(self, reservation_id: str) -> None:
+        async with self._lock:
+            await self.db.execute(
+                "DELETE FROM send_reservations WHERE reservation_id=?",
+                (reservation_id,),
+            )
+            await self.db.commit()
+
+    async def recent_message_records(self, group_key: str, limit: int) -> list[StoredMessage]:
         rows = await (
             await self.db.execute(
-                "SELECT payload FROM messages WHERE group_key=? ORDER BY id DESC LIMIT ?",
+                """SELECT payload, author_id, is_bot, event_key, created_at
+                   FROM messages WHERE group_key=? ORDER BY id DESC LIMIT ?""",
                 (group_key, limit),
             )
         ).fetchall()
-        return _valid_messages(row["payload"] for row in rows)
+        return _stored_messages(rows)
+
+    async def recent_messages(self, group_key: str, limit: int) -> list[RepeaterMessage]:
+        return [record.message for record in await self.recent_message_records(group_key, limit)]
+
+    async def recent_group_records(self, group_key: str, limit: int) -> list[StoredMessage]:
+        rows = await (
+            await self.db.execute(
+                """SELECT m.payload, m.author_id, m.is_bot, m.event_key, m.created_at
+                   FROM messages AS m
+                   WHERE m.group_key=?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM banned_contents bc
+                         WHERE bc.group_key=m.group_key AND bc.content_key=m.content_key
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM banned_keywords bk
+                         WHERE bk.group_key=m.group_key AND bk.keyword=m.keywords
+                     )
+                   ORDER BY m.id DESC LIMIT ?""",
+                (group_key, limit),
+            )
+        ).fetchall()
+        return _stored_messages(rows)
 
     async def recent_topic_messages(self, group_key: str, limit: int) -> list[RepeaterMessage]:
         rows = await (
@@ -546,9 +781,19 @@ class RepeaterStorage:
             )
         ).fetchall()
         banned = {row["content_key"] for row in banned_rows}
+        banned_keyword_rows = await (
+            await self.db.execute(
+                "SELECT keyword FROM banned_keywords WHERE group_key=?",
+                (group_key,),
+            )
+        ).fetchall()
+        banned_keywords = {row["keyword"] for row in banned_keyword_rows}
         grouped: dict[tuple[str, bool], dict] = {}
         for parent in parent_rows:
             signature = str(parent["answer_signature"])
+            answer_keywords = str(parent["answer_keywords"])
+            if answer_keywords in banned_keywords:
+                continue
             has_media = bool(parent["answer_has_media"])
             # Media answers are intentionally local.  Ignore remote rows before
             # aggregating counts so another group's image cannot increase the
@@ -634,6 +879,9 @@ class RepeaterStorage:
         *,
         now: int | None = None,
         max_messages: int = 10_000,
+        author_id: str | int | None = None,
+        is_bot: bool = False,
+        event_key: str | None = None,
     ) -> None:
         content = ensure_message(message)
         keywords = keywords or content.keywords
@@ -649,7 +897,9 @@ class RepeaterStorage:
             previous = await (
                 await self.db.execute(
                     """SELECT content_key, keywords
-                       FROM messages WHERE group_key=? ORDER BY id DESC LIMIT 1""",
+                       FROM messages
+                       WHERE group_key=? AND is_bot=0
+                       ORDER BY id DESC LIMIT 1""",
                     (group_key,),
                 )
             ).fetchone()
@@ -664,14 +914,18 @@ class RepeaterStorage:
                 )
             await self.db.execute(
                 """INSERT INTO messages(
-                       group_key, content_key, payload, keywords, has_media, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?)""",
+                       group_key, content_key, payload, keywords, has_media,
+                       author_id, is_bot, event_key, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     group_key,
                     content.key,
                     content.to_json(),
                     keywords,
                     int(content.has_media),
+                    None if author_id is None else str(author_id),
+                    int(is_bot),
+                    event_key,
                     now,
                 ),
             )
@@ -746,8 +1000,12 @@ class RepeaterStorage:
                          SELECT 1 FROM banned_contents bc
                          WHERE bc.group_key=? AND bc.content_key=m.content_key
                      )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM banned_keywords bk
+                         WHERE bk.group_key=? AND bk.keyword=m.keywords
+                     )
                    GROUP BY m.content_key, m.payload ORDER BY m.id DESC""",
-                (group_key, group_key),
+                (group_key, group_key, group_key),
             )
         ).fetchall()
         messages: list[RepeaterMessage] = []
@@ -832,6 +1090,48 @@ class RepeaterStorage:
             await self.db.commit()
             return message
 
+    async def ban_keyword(
+        self, group_key: str, keyword: str, *, now: int | None = None
+    ) -> bool:
+        keyword = keyword.strip()
+        if not keyword:
+            return False
+        now = int(time.time()) if now is None else now
+        async with self._lock:
+            await self.db.execute(
+                """INSERT OR REPLACE INTO banned_keywords(group_key, keyword, created_at)
+                   VALUES (?, ?, ?)""",
+                (group_key, keyword, now),
+            )
+            await self.db.commit()
+        return True
+
+    async def forget_last_keyword(self, group_key: str) -> str | None:
+        """Ban the answer keyword of the most recent sent message without deleting it."""
+        async with self._lock:
+            row = await (
+                await self.db.execute(
+                    """SELECT payload FROM sent_history
+                       WHERE group_key=? ORDER BY id DESC LIMIT 1""",
+                    (group_key,),
+                )
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                keyword = RepeaterMessage.from_json(row["payload"]).keywords
+            except (TypeError, ValueError):
+                return None
+            if not keyword:
+                return None
+            await self.db.execute(
+                """INSERT OR REPLACE INTO banned_keywords(group_key, keyword, created_at)
+                   VALUES (?, ?, ?)""",
+                (group_key, keyword, int(time.time())),
+            )
+            await self.db.commit()
+            return keyword
+
     async def _refresh_answer_totals(self, group_key: str) -> None:
         await self.db.execute(
             """UPDATE context_answers AS ca
@@ -888,7 +1188,14 @@ class RepeaterStorage:
                    )""",
                 (group_key,),
             )
-            for table in ("messages", "context_answers", "sent_history", "banned_contents"):
+            for table in (
+                "messages",
+                "context_answers",
+                "sent_history",
+                "banned_contents",
+                "banned_keywords",
+                "send_reservations",
+            ):
                 await self.db.execute(f"DELETE FROM {table} WHERE group_key=?", (group_key,))
             await self.db.execute(
                 "UPDATE group_settings SET last_spoke=NULL, learning_barrier=0 WHERE group_key=?",
@@ -945,6 +1252,25 @@ class RepeaterStorage:
         for message in _valid_messages(row["payload"] for row in rows):
             referenced.update(message.media_files)
         return referenced
+
+
+def _stored_messages(rows) -> list[StoredMessage]:
+    messages: list[StoredMessage] = []
+    for row in rows:
+        try:
+            message = RepeaterMessage.from_json(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        messages.append(
+            StoredMessage(
+                message=message,
+                author_id=row["author_id"],
+                is_bot=bool(row["is_bot"]),
+                event_key=row["event_key"],
+                created_at=int(row["created_at"]),
+            )
+        )
+    return messages
 
 
 def _valid_messages(payloads) -> list[RepeaterMessage]:

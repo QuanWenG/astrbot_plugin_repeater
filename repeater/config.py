@@ -16,6 +16,8 @@ def _clamp(value: Any, default: int | float, minimum: int | float, maximum: int 
 class RepeaterConfig:
     enabled: bool = True
     enabled_default: bool = True
+    repeat_ignore_user_ids: tuple[int, ...] = ()
+    learn_queue_max_size: int = 2048
     min_text_length: int = 2
     max_text_length: int = 120
     answer_threshold: int = 3
@@ -27,10 +29,11 @@ class RepeaterConfig:
     speak_check_interval_seconds: int = 60
     speak_base_delay_seconds: int = 600
     speak_activity_factor: float = 5.0
-    speak_continuous_probability: float = 0.5
-    speak_continuous_max: int = 2
+    proactive_recent_messages: int = 100
     duplicate_window: int = 10
-    reply_cooldown_seconds: int = 15
+    reply_cooldown_seconds: int = 5
+    reply_delay_min_seconds: int = 2
+    reply_delay_max_seconds: int = 5
     reply_burst_window_seconds: int = 180
     reply_burst_limit: int = 3
     max_messages_per_group: int = 10_000
@@ -49,12 +52,24 @@ class RepeaterConfig:
         weights = tuple(max(0, int(item)) for item in raw_weights if str(item).lstrip("-").isdigit())
         if not weights or sum(weights) <= 0:
             weights = (7, 23, 70)
+        raw_ignored = data.get("repeat_ignore_user_ids", ())
+        if not isinstance(raw_ignored, (list, tuple, set)):
+            raw_ignored = ()
+        ignored_users = tuple(
+            sorted({int(item) for item in raw_ignored if str(item).lstrip("-").isdigit()})
+        )
         threshold = int(_clamp(data.get("answer_threshold"), 3, len(weights), 100))
         min_length = int(_clamp(data.get("min_text_length"), 2, 1, 1000))
         max_length = int(_clamp(data.get("max_text_length"), 120, min_length, 4000))
+        reply_delay_min = int(_clamp(data.get("reply_delay_min_seconds"), 2, 0, 60))
+        reply_delay_max = int(
+            _clamp(data.get("reply_delay_max_seconds"), 5, reply_delay_min, 60)
+        )
         return cls(
             enabled=bool(data.get("enabled", True)),
             enabled_default=bool(data.get("enabled_default", True)),
+            repeat_ignore_user_ids=ignored_users,
+            learn_queue_max_size=int(_clamp(data.get("learn_queue_max_size"), 2048, 64, 20_000)),
             min_text_length=min_length,
             max_text_length=max_length,
             answer_threshold=threshold,
@@ -72,14 +87,15 @@ class RepeaterConfig:
             speak_activity_factor=float(
                 _clamp(data.get("speak_activity_factor"), 5.0, 0.0, 100.0)
             ),
-            speak_continuous_probability=float(
-                _clamp(data.get("speak_continuous_probability"), 0.5, 0.0, 1.0)
+            proactive_recent_messages=int(
+                _clamp(data.get("proactive_recent_messages"), 100, 10, 1000)
             ),
-            speak_continuous_max=int(_clamp(data.get("speak_continuous_max"), 2, 1, 10)),
             duplicate_window=int(_clamp(data.get("duplicate_window"), 10, 1, 100)),
             reply_cooldown_seconds=int(
-                _clamp(data.get("reply_cooldown_seconds"), 15, 0, 86_400)
+                _clamp(data.get("reply_cooldown_seconds"), 5, 0, 86_400)
             ),
+            reply_delay_min_seconds=reply_delay_min,
+            reply_delay_max_seconds=reply_delay_max,
             reply_burst_window_seconds=int(
                 _clamp(data.get("reply_burst_window_seconds"), 180, 1, 86_400)
             ),
@@ -95,6 +111,14 @@ class RepeaterConfig:
                 _clamp(data.get("media_download_timeout_seconds"), 15, 1, 120)
             ),
         )
+
+    def is_ignored_user(self, user_id: str | int | None) -> bool:
+        if user_id is None:
+            return False
+        try:
+            return int(user_id) in self.repeat_ignore_user_ids
+        except (TypeError, ValueError):
+            return False
 
     @property
     def threshold_choices(self) -> tuple[int, ...]:

@@ -4,7 +4,7 @@ from .config import RepeaterConfig
 from .content import MessageSegment, RepeaterMessage
 from .engine import ProactiveMessage, RepeaterEngine
 from .media import MediaStore, MessageContentParser
-from .storage import GroupStats, ReplyCandidate, ReplyVariant, RepeaterStorage
+from .storage import GroupStats, ReplyCandidate, ReplyVariant, RepeaterStorage, StoredMessage
 
 __all__ = [
     "GroupStats",
@@ -18,4 +18,5 @@ __all__ = [
     "RepeaterEngine",
     "RepeaterMessage",
     "RepeaterStorage",
+    "StoredMessage",
 ]

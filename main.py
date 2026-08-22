@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import random
 import time
+from dataclasses import dataclass
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
@@ -22,6 +25,17 @@ from .repeater.media import MediaError
 PLUGIN_NAME = "astrbot_plugin_repeater"
 
 
+@dataclass(frozen=True, slots=True)
+class _LearnRequest:
+    group_key: str
+    umo: str
+    message: RepeaterMessage
+    author_id: str
+    is_bot: bool
+    event_key: str
+    now: int
+
+
 @register(
     PLUGIN_NAME,
     "QuanWenG",
@@ -37,6 +51,9 @@ class RepeaterPlugin(Star):
         self.media_store: MediaStore | None = None
         self.content_parser: MessageContentParser | None = None
         self._worker: asyncio.Task | None = None
+        self._learn_worker: asyncio.Task | None = None
+        self._learn_queue: asyncio.Queue[_LearnRequest] | None = None
+        self._reply_lock = asyncio.Lock()
         self._last_cleanup = 0
 
     async def initialize(self) -> None:
@@ -60,6 +77,10 @@ class RepeaterPlugin(Star):
             max_text_length=self.plugin_config.max_text_length,
         )
         self.engine = RepeaterEngine(self.storage, self.plugin_config)
+        self._learn_queue = asyncio.Queue(maxsize=self.plugin_config.learn_queue_max_size)
+        self._learn_worker = asyncio.create_task(
+            self._learn_loop(), name="astrbot-repeater-learner"
+        )
         self._worker = asyncio.create_task(
             self._background_loop(), name="astrbot-repeater-speaker"
         )
@@ -84,6 +105,77 @@ class RepeaterPlugin(Star):
     @staticmethod
     def _is_group(event: AstrMessageEvent) -> bool:
         return bool(event.get_group_id())
+
+    @staticmethod
+    def _author_id(event: AstrMessageEvent) -> str:
+        return str(event.get_sender_id())
+
+    @staticmethod
+    def _author_is_bot(event: AstrMessageEvent) -> bool:
+        return bool(
+            getattr(event, "is_bot", False)
+            or getattr(event, "sender_is_bot", False)
+            or getattr(event, "is_sender_bot", False)
+        )
+
+    def _event_key(self, event: AstrMessageEvent) -> str:
+        message_id = getattr(event, "message_id", None)
+        getter = getattr(event, "get_message_id", None)
+        if message_id is None and callable(getter):
+            with contextlib.suppress(Exception):
+                message_id = getter()
+        platform = str(event.get_platform_id())
+        group_id = str(event.get_group_id())
+        if message_id not in (None, ""):
+            return f"{platform}:{group_id}:id:{message_id}"
+        raw = getattr(event, "raw_message", None)
+        if raw in (None, ""):
+            with contextlib.suppress(Exception):
+                raw = repr(event.get_messages())
+        event_time = getattr(event, "time", getattr(event, "timestamp", 0))
+        seed = "|".join(
+            (platform, group_id, self._author_id(event), str(event_time or 0), str(raw or ""))
+        )
+        return "fallback:" + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()
+
+    async def _learn_loop(self) -> None:
+        while True:
+            if self._learn_queue is None:
+                await asyncio.sleep(0)
+                continue
+            request = await self._learn_queue.get()
+            try:
+                if self.engine is not None:
+                    await self.engine.learn(
+                        request.group_key,
+                        request.umo,
+                        request.message,
+                        now=request.now,
+                        author_id=request.author_id,
+                        is_bot=request.is_bot,
+                        event_key=request.event_key,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[repeater] 后台学习失败")
+            finally:
+                self._learn_queue.task_done()
+
+    async def _enqueue_learning(
+        self,
+        storage: RepeaterStorage,
+        request: _LearnRequest,
+    ) -> bool:
+        if self._learn_queue is None:
+            return False
+        try:
+            self._learn_queue.put_nowait(request)
+        except asyncio.QueueFull:
+            await storage.break_context(request.group_key, request.umo, request.now)
+            logger.warning("[repeater] 学习队列已满，已切断群 %s 的上下文", request.group_key)
+            return False
+        return True
 
     def _to_components(self, message: RepeaterMessage) -> list:
         if self.media_store is None:
@@ -126,32 +218,42 @@ class RepeaterPlugin(Star):
                     if removed:
                         logger.info("[repeater] 清理了 %s 条过期低频关系", removed)
                     await self._prune_media()
-                proactive = await engine.choose_proactive(now=now)
-                if proactive is None:
-                    continue
-                for message in proactive.texts:
-                    # A normal reply may have been recorded after the proactive
-                    # batch was selected. Recheck the shared burst window before
-                    # each actual send so the batch cannot overshoot its limit.
-                    if not await storage.reply_allowed(
-                        proactive.group_key,
-                        now=int(time.time()),
-                        cooldown_seconds=self.plugin_config.reply_cooldown_seconds,
-                        burst_window_seconds=self.plugin_config.reply_burst_window_seconds,
-                        burst_limit=self.plugin_config.reply_burst_limit,
-                        bypass_cooldown=True,
-                    ):
-                        break
-                    try:
-                        chain = MessageChain(chain=self._to_components(message))
-                    except (MediaError, OSError, ValueError):
-                        await self._discard_invalid(proactive.group_key, message)
+                reservation_id = None
+                proactive = None
+                chain = None
+                async with self._reply_lock:
+                    proactive = await engine.choose_proactive(now=now)
+                    if proactive is None:
                         continue
-                    sent = await self.context.send_message(proactive.umo, chain)
-                    if sent:
-                        await engine.record_sent(
-                            proactive.group_key, message, now=int(time.time())
+                    try:
+                        chain = MessageChain(chain=self._to_components(proactive.message))
+                    except (MediaError, OSError, ValueError):
+                        await self._discard_invalid(
+                            proactive.group_key, proactive.message
                         )
+                        continue
+                    reservation_id = await engine.reserve_sent(
+                        proactive.group_key,
+                        proactive.message,
+                        now=int(time.time()),
+                    )
+                    if reservation_id is None:
+                        continue
+                try:
+                    sent = await self.context.send_message(proactive.umo, chain)
+                except BaseException:
+                    if reservation_id is not None:
+                        await engine.cancel_reserved(reservation_id)
+                    raise
+                if reservation_id is not None:
+                    if sent:
+                        await engine.complete_reserved(
+                            proactive.group_key,
+                            reservation_id,
+                            now=int(time.time()),
+                        )
+                    else:
+                        await engine.cancel_reserved(reservation_id)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -159,15 +261,21 @@ class RepeaterPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def on_group_message(self, event: AstrMessageEvent):
+        author_id = self._author_id(event)
         if (
             not self.plugin_config.enabled
             or not self._is_group(event)
-            or event.get_sender_id() == event.get_self_id()
+            or author_id == str(event.get_self_id())
+            or self.plugin_config.is_ignored_user(author_id)
+            or self._author_is_bot(event)
         ):
             return
         storage, engine, _, parser = self._ready()
         group_key = self._group_key(event)
         if not await storage.is_enabled(group_key, event.unified_msg_origin):
+            return
+        event_key = self._event_key(event)
+        if not await storage.claim_event(event_key, group_key, now=int(time.time())):
             return
         message = await parser.parse(
             event.get_messages(), is_wake=event.is_at_or_wake_command
@@ -176,17 +284,55 @@ class RepeaterPlugin(Star):
             await storage.break_context(group_key, event.unified_msg_origin)
             return
 
-        # 与 Pallas 一致：先按已有语料找回复，再学习当前消息。
-        reply = await engine.choose_reply(group_key, message)
-        await engine.learn(group_key, event.unified_msg_origin, message)
-        if reply is not None:
+        # 先按已有语料找回复，再把当前消息放入同一 FIFO 学习队列。
+        # 发送资格在延迟结束后 reservation，避免未发送内容污染历史。
+        async with self._reply_lock:
+            reply = await engine.choose_reply(group_key, message)
+            await self._enqueue_learning(
+                storage,
+                _LearnRequest(
+                    group_key=group_key,
+                    umo=event.unified_msg_origin,
+                    message=message,
+                    author_id=author_id,
+                    is_bot=False,
+                    event_key=event_key,
+                    now=int(time.time()),
+                ),
+            )
+            if reply is None:
+                return
             try:
                 chain = self._to_components(reply)
             except (MediaError, OSError, ValueError):
                 await self._discard_invalid(group_key, reply)
                 return
-            await engine.record_sent(group_key, reply)
+
+        delay = random.randint(
+            self.plugin_config.reply_delay_min_seconds,
+            self.plugin_config.reply_delay_max_seconds,
+        )
+        if delay:
+            await asyncio.sleep(delay)
+        async with self._reply_lock:
+            reservation_id = await engine.reserve_sent(
+                group_key,
+                reply,
+                now=int(time.time()),
+            )
+        if reservation_id is None:
+            return
+        try:
             yield event.chain_result(chain)
+        except BaseException:
+            await engine.cancel_reserved(reservation_id)
+            raise
+        else:
+            await engine.complete_reserved(
+                group_key,
+                reservation_id,
+                now=int(time.time()),
+            )
 
     @filter.command_group("repeater")
     def repeater(self):
@@ -242,6 +388,18 @@ class RepeaterPlugin(Star):
             await self._prune_media()
             yield event.plain_result("已删除并禁止该内容再次在本群发送。")
 
+    @repeater.command("forget_keyword")
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    async def repeater_forget_keyword(self, event: AstrMessageEvent):
+        """禁止最近发言所属的整类答案，但保留已有语料。"""
+        storage, _, _, _ = self._ready()
+        keyword = await storage.forget_last_keyword(self._group_key(event))
+        if keyword is None:
+            yield event.plain_result("本群还没有可封禁关键词的复读机发言。")
+        else:
+            yield event.plain_result(f"已在本群禁止关键词：{keyword}")
+
     @repeater.command("clear")
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
@@ -258,6 +416,13 @@ class RepeaterPlugin(Star):
         yield event.plain_result("已清空本群全部复读机语料和禁用记录。")
 
     async def terminate(self) -> None:
+        if self._learn_queue is not None and self._learn_worker is not None:
+            await self._learn_queue.join()
+            self._learn_worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._learn_worker
+            self._learn_worker = None
+            self._learn_queue = None
         if self._worker is not None:
             self._worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):

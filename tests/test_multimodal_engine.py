@@ -105,11 +105,13 @@ async def test_captioned_media_only_matches_media_answers(storage):
 async def test_multimodal_repeat_deduplicates_by_complete_chain(storage):
     engine = engine_for(storage, repeat_threshold=3)
     message = mixed("同一张", "same.png")
-    await engine.learn("g1", "umo:g1", message)
-    await engine.learn("g1", "umo:g1", message)
-    assert await engine.choose_reply("g1", message) == message
-    await engine.record_sent("g1", message)
-    assert await engine.choose_reply("g1", message) is None
+    await engine.learn("g1", "umo:g1", "铺垫", now=90)
+    await engine.record_sent("g1", "机器人说过话", now=91)
+    await engine.learn("g1", "umo:g1", message, now=100)
+    await engine.learn("g1", "umo:g1", message, now=101)
+    assert await engine.choose_reply("g1", message, now=102) == message
+    await engine.record_sent("g1", message, now=102)
+    assert await engine.choose_reply("g1", message, now=108) is None
 
 
 @pytest.mark.asyncio
@@ -118,13 +120,14 @@ async def test_proactive_can_return_media_and_tracks_references(storage):
         storage,
         speak_base_delay_seconds=0,
         speak_activity_factor=0,
-        speak_continuous_probability=0,
     )
-    for index in range(10):
+    await engine.learn("g1", "umo:g1", image("0.png"), now=100)
+    await engine.record_sent("g1", "机器人说过话", now=100)
+    for index in range(1, 10):
         await engine.learn("g1", "umo:g1", image(f"{index}.png"), now=100 + index)
     proactive = await engine.choose_proactive(now=200)
-    assert proactive is not None and proactive.texts[0].has_media
+    assert proactive is not None and proactive.message.has_media
     assert await storage.referenced_media() == {f"{index}.png" for index in range(10)}
 
-    await engine.record_sent("g1", proactive.texts[0], now=200)
-    assert await storage.forget_last("g1") == proactive.texts[0]
+    await engine.record_sent("g1", proactive.message, now=200)
+    assert await storage.forget_last("g1") == proactive.message

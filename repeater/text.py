@@ -45,3 +45,16 @@ def extract_keywords(text: str) -> str:
     compact = re.sub(r"\s+", "", text).lower()
     return compact[:24] or text.lower()
 
+
+def should_skip_context_lookup(plain_text: str, keywords: str) -> bool:
+    """Match Pallas' noise gate before querying learned context."""
+    plain = plain_text.strip()
+    if not plain:
+        return True
+    keyword_count = len([item for item in keywords.split() if item])
+    if keyword_count == 0:
+        return len(plain) <= 4
+    if keyword_count == 1:
+        return len(plain) <= 2
+    return False
+

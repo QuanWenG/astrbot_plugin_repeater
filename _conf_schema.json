@@ -9,6 +9,18 @@
     "type": "bool",
     "default": true
   },
+  "repeat_ignore_user_ids": {
+    "description": "跟读和学习时忽略的用户 ID",
+    "hint": "可填写其他 Bot 或系统账号的数字 ID。",
+    "type": "list",
+    "default": []
+  },
+  "learn_queue_max_size": {
+    "description": "后台学习队列最大长度",
+    "hint": "队列满时会切断本次上下文，避免学习拖垮消息处理。",
+    "type": "int",
+    "default": 2048
+  },
   "min_text_length": {
     "description": "收录纯文本消息的最短长度",
     "type": "int",
@@ -90,15 +102,10 @@
     "type": "float",
     "default": 5.0
   },
-  "speak_continuous_probability": {
-    "description": "主动发言后继续接一句的概率",
-    "type": "float",
-    "default": 0.5
-  },
-  "speak_continuous_max": {
-    "description": "一次主动发言最多连续句数",
+  "proactive_recent_messages": {
+    "description": "主动发言候选的近期消息数量",
     "type": "int",
-    "default": 2
+    "default": 100
   },
   "duplicate_window": {
     "description": "近期消息与回复去重窗口",
@@ -106,17 +113,28 @@
     "default": 10
   },
   "reply_cooldown_seconds": {
-    "description": "同群普通接话的最短间隔（秒）",
+    "description": "同群被动回复的最短间隔（秒）",
+    "hint": "默认与 Pallas-Bot 一致；普通接话和连续复读共用此冷却。",
     "type": "int",
-    "default": 15
+    "default": 5
+  },
+  "reply_delay_min_seconds": {
+    "description": "被动回复前的最短等待时间（秒）",
+    "type": "int",
+    "default": 2
+  },
+  "reply_delay_max_seconds": {
+    "description": "被动回复前的最长等待时间（秒）",
+    "type": "int",
+    "default": 5
   },
   "reply_burst_window_seconds": {
-    "description": "普通/主动发言短窗限制的时间范围（秒）",
+    "description": "被动回复短窗限制的时间范围（秒）",
     "type": "int",
     "default": 180
   },
   "reply_burst_limit": {
-    "description": "短窗内普通/主动发言最多次数",
+    "description": "短窗内被动回复最多次数",
     "type": "int",
     "default": 3
   },

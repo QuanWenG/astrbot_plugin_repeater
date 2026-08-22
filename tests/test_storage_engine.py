@@ -6,6 +6,7 @@ import pytest
 import pytest_asyncio
 
 from repeater.config import RepeaterConfig
+from repeater.content import RepeaterMessage
 from repeater.engine import RepeaterEngine
 from repeater.storage import RepeaterStorage
 
@@ -47,9 +48,9 @@ def engine_for(storage, **overrides):
 async def test_learns_context_and_replies_after_training(storage):
     engine = engine_for(storage)
     for index in range(3):
-        await engine.learn("g1", "umo:g1", "你好", now=100 + index * 2)
-        await engine.learn("g1", "umo:g1", "你好呀", now=101 + index * 2)
-    assert await engine.choose_reply("g1", "你好") == "你好呀"
+        await engine.learn("g1", "umo:g1", "今天天气", now=100 + index * 2)
+        await engine.learn("g1", "umo:g1", "记得带伞", now=101 + index * 2)
+    assert await engine.choose_reply("g1", "今天天气") == "记得带伞"
 
 
 @pytest.mark.asyncio
@@ -65,13 +66,175 @@ async def test_cross_group_answer_requires_distinct_group_threshold(storage):
 
 
 @pytest.mark.asyncio
+async def test_short_single_keyword_prompt_skips_context_lookup(storage):
+    engine = engine_for(storage)
+    await engine.learn("g1", "umo:g1", "可以", now=100)
+    await engine.learn("g1", "umo:g1", "答案", now=101)
+
+    # Pallas treats a two-character, one-keyword message as conversational
+    # noise for ordinary context replies. The repeat branch is checked first.
+    assert await engine.choose_reply("g1", "可以", now=200) is None
+
+
+@pytest.mark.asyncio
+async def test_similar_phrases_use_their_exact_keyword_context(storage, monkeypatch):
+    import repeater.content as content_module
+
+    keyword_map = {
+        "可以什么": "可以什么",
+        "什么可以": "什么可以",
+        "对应一": "对应一",
+        "对应二": "对应二",
+        "填充": "填充",
+    }
+    monkeypatch.setattr(content_module, "extract_keywords", keyword_map.__getitem__)
+    engine = engine_for(storage, duplicate_window=1)
+
+    await engine.learn("g1", "umo:g1", "可以什么", now=100)
+    await engine.learn("g1", "umo:g1", "对应一", now=101)
+    await engine.learn("g1", "umo:g1", "填充", now=102)
+    await engine.learn("g1", "umo:g1", "什么可以", now=110)
+    await engine.learn("g1", "umo:g1", "对应二", now=111)
+    await engine.learn("g1", "umo:g1", "填充", now=112)
+
+    assert await engine.choose_reply("g1", "可以什么", now=200) == "对应一"
+    assert await engine.choose_reply("g1", "什么可以", now=200) == "对应二"
+
+
+@pytest.mark.asyncio
+async def test_same_keyword_answers_are_not_replayed_for_keyword_collisions(storage, monkeypatch):
+    import repeater.content as content_module
+
+    keyword_map = {
+        "上下文": "可以",
+        "可以": "可以",
+        "填充": "填充",
+        "可以什么": "可以",
+        "什么可以": "可以",
+    }
+    monkeypatch.setattr(content_module, "extract_keywords", keyword_map.__getitem__)
+    engine = engine_for(storage)
+
+    # Build a frequent relation whose context and answer have the same keyword,
+    # which is exactly the candidate Pallas excludes with answer_key == keywords.
+    await engine.learn("g1", "umo:g1", "上下文", now=100)
+    await engine.learn("g1", "umo:g1", "可以", now=101)
+    await engine.learn("g1", "umo:g1", "上下文", now=102)
+    await engine.learn("g1", "umo:g1", "可以", now=103)
+    await engine.learn("g1", "umo:g1", "上下文", now=104)
+    await engine.learn("g1", "umo:g1", "可以", now=105)
+
+    assert await engine.choose_reply("g1", "可以", now=200) is None
+    assert await engine.choose_reply("g1", "可以什么", now=200) is None
+    assert await engine.choose_reply("g1", "什么可以", now=200) is None
+
+
+@pytest.mark.asyncio
 async def test_repeat_triggers_once_on_third_identical_message(storage):
     engine = engine_for(storage, repeat_threshold=3)
+    await engine.learn("g1", "umo:g1", "铺垫", now=90)
+    await engine.record_sent("g1", "机器人说过话", now=91)
     await engine.learn("g1", "umo:g1", "复读这句", now=100)
     await engine.learn("g1", "umo:g1", "复读这句", now=101)
-    assert await engine.choose_reply("g1", "复读这句") == "复读这句"
+    assert await engine.choose_reply("g1", "复读这句", now=102) == "复读这句"
     await engine.record_sent("g1", "复读这句", now=102)
-    assert await engine.choose_reply("g1", "复读这句") is None
+    assert await engine.choose_reply("g1", "复读这句", now=108) is None
+
+
+@pytest.mark.asyncio
+async def test_repeat_respects_shared_cooldown_and_suppresses_only_immediate_echo(storage):
+    engine = engine_for(storage, repeat_threshold=3, reply_cooldown_seconds=5)
+    await engine.learn("g1", "umo:g1", "复读这句", now=100)
+    await engine.learn("g1", "umo:g1", "复读这句", now=101)
+    assert await engine.choose_reply("g1", "复读这句", now=200) == "复读这句"
+
+    await engine.record_sent("g1", "复读这句", now=200)
+    assert await engine.choose_reply("g1", "复读这句", now=206) is None
+
+    await engine.record_sent("g1", "机器人说过话", now=206)
+    assert await engine.choose_reply("g1", "复读这句", now=212) == "复读这句"
+
+
+@pytest.mark.asyncio
+async def test_event_claim_and_send_reservation_are_single_use(storage):
+    assert await storage.claim_event("event-1", "g1", now=100)
+    assert not await storage.claim_event("event-1", "g1", now=101)
+    assert await storage.claim_event("event-2", "g1", now=101)
+
+    kwargs = {
+        "cooldown_seconds": 5,
+        "burst_window_seconds": 180,
+        "burst_limit": 3,
+    }
+    reservation = await storage.reserve_send("g1", "待发送", now=200, **kwargs)
+    assert reservation is not None
+    assert not await storage.reply_allowed("g1", now=201, **kwargs)
+    assert await storage.complete_send(reservation, now=202) == "待发送"
+    assert await storage.recent_sent("g1", 1) == [RepeaterMessage.from_text("待发送").key]
+
+    cancelled = await storage.reserve_send("g1", "取消发送", now=208, **kwargs)
+    assert cancelled is not None
+    await storage.cancel_send(cancelled)
+    assert await storage.reply_allowed("g1", now=220, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_repeat_uses_human_messages_only(storage):
+    engine = engine_for(storage, repeat_threshold=3)
+    await storage.record_message(
+        "g1", "umo:g1", "相同消息", now=100, author_id="bot-2", is_bot=True
+    )
+    await engine.learn("g1", "umo:g1", "相同消息", now=101, author_id="100")
+    await engine.learn("g1", "umo:g1", "相同消息", now=102, author_id="100")
+
+    assert await engine.choose_reply("g1", "相同消息", now=200) == "相同消息"
+
+
+@pytest.mark.asyncio
+async def test_keyword_ban_hides_answer_class_without_deleting_corpus(storage, monkeypatch):
+    import repeater.content as content_module
+
+    keyword_map = {"触发": "prompt-key", "答案": "answer-key"}
+    monkeypatch.setattr(content_module, "extract_keywords", keyword_map.__getitem__)
+    engine = engine_for(storage)
+    await engine.learn("g1", "umo:g1", "触发", now=100)
+    await engine.learn("g1", "umo:g1", "答案", now=101)
+    assert await storage.find_candidates("prompt-key", "g1", 1)
+
+    assert await storage.ban_keyword("g1", "answer-key", now=200)
+    assert await storage.find_candidates("prompt-key", "g1", 1) == []
+    assert (await storage.stats("g1", "umo:g1")).message_count == 2
+
+
+@pytest.mark.asyncio
+async def test_proactive_filters_newlines_from_recent_pool(storage):
+    engine = engine_for(
+        storage,
+        speak_base_delay_seconds=0,
+        speak_activity_factor=0,
+        proactive_recent_messages=50,
+    )
+    await engine.learn("g1", "umo:g1", "开场", now=100)
+    await engine.record_sent("g1", "机器人说过话", now=100)
+    for index, text in enumerate(
+        [
+            "普通内容",
+            "带有\n换行",
+            "另一条内容",
+            "第三条内容",
+            "第四条内容",
+            "第五条内容",
+            "第六条内容",
+            "第七条内容",
+            "第八条内容",
+        ],
+        start=1,
+    ):
+        await engine.learn("g1", "umo:g1", text, now=100 + index)
+
+    proactive = await engine.choose_proactive(now=200)
+    assert proactive is not None
+    assert "\n" not in proactive.message.plain_text
 
 
 @pytest.mark.asyncio
@@ -80,38 +243,54 @@ async def test_proactive_speaking_waits_for_activity_and_does_not_repeat_without
         storage,
         speak_base_delay_seconds=0,
         speak_activity_factor=0,
-        speak_continuous_probability=0,
     )
-    for index in range(10):
+    await engine.learn("g1", "umo:g1", "第0句话", now=100)
+    await engine.record_sent("g1", "机器人说过话", now=100)
+    for index in range(1, 10):
         await engine.learn("g1", "umo:g1", f"第{index}句话", now=100 + index)
     proactive = await engine.choose_proactive(now=200)
     assert proactive is not None
     assert proactive.group_key == "g1"
     assert proactive.umo == "umo:g1"
-    assert len(proactive.texts) == 1
 
-    await engine.record_sent("g1", proactive.texts[0], now=200)
+    await engine.record_sent("g1", proactive.message, now=200)
     assert await engine.choose_proactive(now=300) is None
 
 
 @pytest.mark.asyncio
-async def test_proactive_continuous_messages_respect_burst_capacity(storage):
-    config = RepeaterConfig(
-        answer_threshold=1,
-        answer_threshold_weights=(1,),
-        speak_base_delay_seconds=0,
-        speak_activity_factor=0,
-        speak_continuous_probability=1,
-        speak_continuous_max=2,
-        reply_burst_limit=1,
-    )
+async def test_proactive_always_returns_one_message_and_ignores_legacy_chain_config(storage):
+    config = RepeaterConfig.from_mapping({
+        "answer_threshold": 1,
+        "answer_threshold_weights": [1],
+        "speak_base_delay_seconds": 0,
+        "speak_activity_factor": 0,
+        "speak_continuous_probability": 1,
+        "speak_continuous_max": 10,
+    })
     engine = RepeaterEngine(storage, config, rng=ContinuousRng())
-    for index in range(10):
+    await engine.learn("g1", "umo:g1", "第0句话", now=100)
+    await engine.record_sent("g1", "机器人说过话", now=100)
+    for index in range(1, 10):
         await engine.learn("g1", "umo:g1", f"第{index}句话", now=100 + index)
 
     proactive = await engine.choose_proactive(now=200)
     assert proactive is not None
-    assert len(proactive.texts) == 1
+    assert proactive.message.plain_text.startswith("第")
+    assert not hasattr(config, "speak_continuous_probability")
+    assert not hasattr(proactive, "texts")
+
+
+@pytest.mark.asyncio
+async def test_proactive_uses_only_current_runtime_activity(storage):
+    first = engine_for(storage, speak_base_delay_seconds=0, speak_activity_factor=0)
+    await first.learn("g1", "umo:g1", "第0句话", now=100)
+    await first.record_sent("g1", "机器人说过话", now=100)
+    for index in range(1, 10):
+        await first.learn("g1", "umo:g1", f"第{index}句话", now=100 + index)
+    assert await first.choose_proactive(now=200) is not None
+
+    restarted = engine_for(storage, speak_base_delay_seconds=0, speak_activity_factor=0)
+    assert await restarted.choose_proactive(now=300) is None
 
 
 @pytest.mark.asyncio
@@ -173,11 +352,31 @@ async def test_text_answers_share_keyword_signature_and_keep_variants(storage, m
 
 
 @pytest.mark.asyncio
+async def test_recent_answer_keyword_suppresses_alternate_wording(storage, monkeypatch):
+    import repeater.content as content_module
+
+    monkeypatch.setattr(
+        content_module,
+        "extract_keywords",
+        lambda text: "prompt-key" if text == "触发消息" else "answer-key",
+    )
+    engine = engine_for(storage, duplicate_window=10, reply_cooldown_seconds=5)
+    for index, answer in enumerate(("答案一", "答案二", "答案二")):
+        await engine.learn("g1", "umo:g1", "触发消息", now=100 + index * 3)
+        await engine.learn("g1", "umo:g1", answer, now=101 + index * 3)
+
+    reply = await engine.choose_reply("g1", "触发消息", now=120)
+    assert reply is not None
+    await engine.record_sent("g1", reply, now=120)
+    assert await engine.choose_reply("g1", "触发消息", now=126) is None
+
+
+@pytest.mark.asyncio
 async def test_recent_topic_weight_prefers_coherent_answer(storage, monkeypatch):
     import repeater.content as content_module
 
     keyword_map = {
-        "触发": "prompt-key",
+        "触发消息": "prompt-key",
         "主题答案": "topic-key",
         "普通答案": "plain-key",
         "主题词": "topic-key",
@@ -192,15 +391,15 @@ async def test_recent_topic_weight_prefers_coherent_answer(storage, monkeypatch)
         topics_importance=10_000,
     )
     engine = RepeaterEngine(storage, config, rng=MaxWeightRng())
-    await engine.learn("g1", "umo:g1", "触发", now=100)
+    await engine.learn("g1", "umo:g1", "触发消息", now=100)
     await engine.learn("g1", "umo:g1", "主题答案", now=101)
     for index in range(3):
-        await engine.learn("g1", "umo:g1", "触发", now=110 + index * 2)
+        await engine.learn("g1", "umo:g1", "触发消息", now=110 + index * 2)
         await engine.learn("g1", "umo:g1", "普通答案", now=111 + index * 2)
     await engine.learn("g1", "umo:g1", "主题词", now=120)
     await engine.learn("g1", "umo:g1", "填充", now=121)
 
-    assert await engine.choose_reply("g1", "触发") == "主题答案"
+    assert await engine.choose_reply("g1", "触发消息") == "主题答案"
 
 
 @pytest.mark.asyncio
@@ -233,32 +432,20 @@ async def test_learning_barrier_skips_cross_event_relation(storage):
 
 
 @pytest.mark.asyncio
-async def test_reply_allowed_enforces_cooldown_and_burst_limit(storage):
+async def test_reply_allowed_matches_pallas_cooldown_boundary(storage):
+    kwargs = {
+        "cooldown_seconds": 5,
+        "burst_window_seconds": 180,
+        "burst_limit": 3,
+    }
+    assert await storage.reply_allowed("g1", now=100, **kwargs)
     await storage.record_sent("g1", "第一句", now=100)
-    assert not await storage.reply_allowed(
-        "g1", now=110, cooldown_seconds=15, burst_window_seconds=180, burst_limit=3
-    )
+    assert not await storage.reply_allowed("g1", now=105, **kwargs)
+    assert await storage.reply_allowed("g1", now=106, **kwargs)
     assert await storage.reply_allowed(
-        "g1",
-        now=110,
-        cooldown_seconds=15,
-        burst_window_seconds=180,
-        burst_limit=3,
-        bypass_cooldown=True,
+        "g1", now=100, cooldown_seconds=0, burst_window_seconds=180, burst_limit=3
     )
-    assert await storage.reply_allowed(
-        "g1", now=116, cooldown_seconds=15, burst_window_seconds=180, burst_limit=3
-    )
-    await storage.record_sent("g1", "第二句", now=116)
-    await storage.record_sent("g1", "第三句", now=132)
-    assert not await storage.reply_allowed(
-        "g1", now=148, cooldown_seconds=15, burst_window_seconds=180, burst_limit=3
-    )
-    assert await storage.reply_allowed(
-        "g1",
-        now=148,
-        cooldown_seconds=15,
-        burst_window_seconds=180,
-        burst_limit=3,
-        bypass_cooldown=True,
-    ) is False
+    await storage.record_sent("g1", "第二句", now=106)
+    await storage.record_sent("g1", "第三句", now=112)
+    assert not await storage.reply_allowed("g1", now=118, **kwargs)
+    assert await storage.reply_allowed("g1", now=281, **kwargs)
