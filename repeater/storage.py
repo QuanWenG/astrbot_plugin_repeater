@@ -564,6 +564,16 @@ class RepeaterStorage:
         burst_window_seconds: int,
         burst_limit: int,
     ) -> bool:
+        # Both reply selection and the final send reservation must honor /off.
+        # Callers hold _lock, so the check and reservation cannot race set_enabled.
+        settings = await (
+            await self.db.execute(
+                "SELECT enabled FROM group_settings WHERE group_key=?", (group_key,)
+            )
+        ).fetchone()
+        enabled = self.enabled_default if settings is None else bool(settings["enabled"])
+        if not enabled:
+            return False
         pending = await (
             await self.db.execute(
                 "SELECT 1 FROM send_reservations WHERE group_key=? LIMIT 1",

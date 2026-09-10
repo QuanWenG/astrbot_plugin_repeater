@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 
 from repeater.config import RepeaterConfig
-from repeater.content import RepeaterMessage
+from repeater.content import MessageSegment, RepeaterMessage
 from repeater.engine import RepeaterEngine
 from repeater.storage import RepeaterStorage
 
@@ -311,6 +311,125 @@ async def test_group_disable_forget_clear_and_stats(storage):
     assert stats.message_count == 0
     assert stats.relation_count == 0
     assert stats.enabled is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply_type", ["context", "repeat", "image", "face"])
+async def test_disabled_group_blocks_replies_and_reenables_with_corpus(storage, reply_type):
+    engine = engine_for(storage)
+    if reply_type == "context":
+        prompt = RepeaterMessage.from_text("今天天气")
+        answer = RepeaterMessage.from_text("记得带伞")
+        for index in range(3):
+            await engine.learn("g1", "umo:g1", prompt, now=100 + index * 2)
+            await engine.learn("g1", "umo:g1", answer, now=101 + index * 2)
+    else:
+        segment = {
+            "repeat": MessageSegment("plain", "复读这句"),
+            "image": MessageSegment("image", "repeat.gif"),
+            "face": MessageSegment("face", 66),
+        }[reply_type]
+        prompt = answer = RepeaterMessage.create((segment,))
+        await engine.learn("g1", "umo:g1", prompt, now=100)
+        await engine.learn("g1", "umo:g1", prompt, now=101)
+
+    assert await engine.choose_reply("g1", prompt, now=200) == answer
+    before = await storage.stats("g1", "umo:g1")
+    await storage.set_enabled("g1", "umo:g1", False)
+
+    assert await engine.choose_reply("g1", prompt, now=210) is None
+    disabled = await storage.stats("g1", "umo:g1")
+    assert not disabled.enabled
+    assert disabled.message_count == before.message_count
+    assert disabled.relation_count == before.relation_count
+
+    await storage.set_enabled("g1", "umo:g1", True)
+    assert await engine.choose_reply("g1", prompt, now=220) == answer
+
+
+@pytest.mark.asyncio
+async def test_disabled_group_blocks_reply_selected_before_delay(storage):
+    engine = engine_for(storage)
+    await engine.learn("g1", "umo:g1", "复读这句", now=100)
+    await engine.learn("g1", "umo:g1", "复读这句", now=101)
+    reply = await engine.choose_reply("g1", "复读这句", now=200)
+    assert reply is not None
+
+    # The off command runs during the plugin's random delay, before reservation.
+    await storage.set_enabled("g1", "umo:g1", False)
+    assert await engine.reserve_sent("g1", reply, now=205) is None
+    assert await storage.recent_sent("g1", 10) == []
+    assert (await storage.stats("g1", "umo:g1")).last_spoke is None
+
+    await storage.set_enabled("g1", "umo:g1", True)
+    reservation = await engine.reserve_sent("g1", reply, now=206)
+    assert reservation is not None
+    await engine.cancel_reserved(reservation)
+
+
+@pytest.mark.asyncio
+async def test_proactive_skips_disabled_group_and_continues_other_groups(storage):
+    engine = engine_for(storage, speak_base_delay_seconds=0, speak_activity_factor=0)
+    for group_key in ("g1", "g2"):
+        for index in range(10):
+            await engine.learn(group_key, f"umo:{group_key}", f"第{index}句话", now=100 + index)
+        await engine.record_sent(group_key, "机器人说过话", now=100)
+    proactive = await engine.choose_proactive(now=200)
+    assert proactive is not None and proactive.group_key == "g1"
+
+    await storage.set_enabled("g1", "umo:g1", False)
+    proactive = await engine.choose_proactive(now=201)
+    assert proactive is not None and proactive.group_key == "g2"
+
+    await storage.set_enabled("g2", "umo:g2", False)
+    assert await engine.choose_proactive(now=202) is None
+
+
+@pytest.mark.asyncio
+async def test_disabled_group_blocks_selected_proactive_reservation(storage):
+    engine = engine_for(storage, speak_base_delay_seconds=0, speak_activity_factor=0)
+    for index in range(10):
+        await engine.learn("g1", "umo:g1", f"第{index}句话", now=100 + index)
+    await engine.record_sent("g1", "机器人说过话", now=100)
+    proactive = await engine.choose_proactive(now=200)
+    assert proactive is not None
+    before = await storage.recent_sent("g1", 10)
+
+    await storage.set_enabled("g1", "umo:g1", False)
+    assert await engine.reserve_sent(proactive.group_key, proactive.message, now=201) is None
+    assert await storage.recent_sent("g1", 10) == before
+    assert (await storage.stats("g1", "umo:g1")).last_spoke == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled_default", [True, False])
+async def test_send_gate_respects_new_group_default_and_explicit_setting(storage, enabled_default):
+    storage.enabled_default = enabled_default
+    engine = engine_for(storage)
+    kwargs = {"cooldown_seconds": 0, "burst_window_seconds": 180, "burst_limit": 3}
+    assert await storage.reply_allowed("g1", now=100, **kwargs) is enabled_default
+    reservation = await engine.reserve_sent("g1", "待发送", now=100)
+    assert (reservation is not None) is enabled_default
+    if reservation is not None:
+        await engine.cancel_reserved(reservation)
+
+    await storage.set_enabled("g1", "umo:g1", not enabled_default)
+    assert await storage.reply_allowed("g1", now=101, **kwargs) is not enabled_default
+    reservation = await engine.reserve_sent("g1", "待发送", now=101)
+    assert (reservation is not None) is not enabled_default
+    if reservation is not None:
+        await engine.cancel_reserved(reservation)
+
+
+@pytest.mark.asyncio
+async def test_disabled_group_send_gate_survives_storage_reopen(storage):
+    await storage.set_enabled("g1", "umo:g1", False)
+    await storage.close()
+    await storage.open()
+
+    engine = engine_for(storage)
+    assert await engine.reserve_sent("g1", "待发送", now=200) is None
+    assert not await storage.is_enabled("g1", "umo:g1")
 
 
 @pytest.mark.asyncio
